@@ -960,6 +960,7 @@ struct ReplaySession::Impl {
 
   size_t stop_at_event = kNoEvent;  // see handle()
   bool reached_stop_event = false;
+  size_t moment_event = kNoEvent;  // the event of the moment run_to_moment() is heading for (see prepare())
 
   bool prepare(BpMode mode, std::vector<Hit>* hits, Stop* bp_stop) {
     for (int guard = 0; guard < 1000000; ++guard) {
@@ -970,9 +971,13 @@ struct ReplaySession::Impl {
         return false;
       }
       const Event* e = peek();
+      // A run to a moment does not process events at or after the moment's
+      // own: the moment lies before that event (it may be the very point where
+      // the recording switched threads), and run_to_moment() lands on it.
+      if (moment_event != kNoEvent && st.pos >= moment_event) break;
       // Another thread or process ends here: killed while parked (SIGKILL
-      // from the current thread, made for real).
-      if (e && e->kind == EventKind::kExit && e->tid != cur_tid && parked.count(e->tid)) {
+      // from the current thread, made for real; once that call has run).
+      if (e && e->kind == EventKind::kExit && e->tid != cur_tid && parked.count(e->tid) && st.pending == kNoEvent) {
         if (!reap_parked(e->tid)) return false;
         st.pos++;
         continue;
@@ -1007,7 +1012,7 @@ struct ReplaySession::Impl {
       }
       break;
     }
-    if (deliver == 0 && st.inject_pending == 0 && st.launched &&
+    if (deliver == 0 && st.inject_pending == 0 && st.launched && !(moment_event != kNoEvent && st.pos >= moment_event) &&
         (stop == StopKind::kSyscallExit || stop == StopKind::kSignal || stop == StopKind::kNone)) {
       bool interrupted = false;
       uint32_t was = cur_tid;
@@ -1410,6 +1415,11 @@ struct ReplaySession::Impl {
     bool makes_child = e->nr == SYS_clone || e->nr == SYS_fork || e->nr == SYS_vfork;
     uint64_t sig_a0 = 0, sig_a1 = 0;
     bool sig_ours = mode == ReplayMode::kSignalSelf && signal_target(*e, &sig_a0, &sig_a1);
+    if (mode == ReplayMode::kSignalSelf && env_flag("TAPEDECK_DEBUG_SIGNALS")) {
+      fprintf(stderr, "signal call at event %zu: %s -> %s (target %llu), emu entry %d\n", st.pos - 1,
+              format_call(*e).c_str(), sig_ours ? "made for real" : "answered from the trace",
+              static_cast<unsigned long long>(sig_a0), emu_entry ? 1 : 0);
+    }
     if (emu_entry) {
       // Stopped under PTRACE_SYSEMU, so the call will not be made. Most are
       // answered from the trace anyway; the rest must be made for real.
@@ -1601,6 +1611,10 @@ struct ReplaySession::Impl {
     switch (st.pending_mode) {
       case ReplayMode::kExecuteThenSetResult:
       case ReplayMode::kSignalSelf:
+        if (st.pending_mode == ReplayMode::kSignalSelf && env_flag("TAPEDECK_DEBUG_SIGNALS")) {
+          fprintf(stderr, "signal call at event %zu returned %lld (rdi %llu rsi %llu)\n", idx, static_cast<long long>(got),
+                  static_cast<unsigned long long>(r.rdi), static_cast<unsigned long long>(r.rsi));
+        }
         restore_args();
         r.rax = static_cast<uint64_t>(e.ret);
         if (!set_regs(pid, r)) diverge("cannot set the registers");
@@ -1834,10 +1848,29 @@ struct ReplaySession::Impl {
         return true;
       }
       if (w == t && WIFSTOPPED(s)) ptrace(PTRACE_CONT, t, nullptr, nullptr);
+      if (w < 0 && errno == ECHILD) {  // already reaped: it is gone
+        pid_t proc = it->second.proc;
+        parked.erase(it);
+        bool others = proc == cur_proc;
+        for (const auto& [r, p] : parked) others = others || p.proc == proc;
+        if (!others) forget_process(proc);
+        return true;
+      }
       if (w < 0) break;
       usleep(1000);
     }
-    diverge(strprintf("the recording has thread %u ending here, but it is still running", rec));
+    std::string state;
+    {
+      std::ifstream f(strprintf("/proc/%d/status", t));
+      std::string line;
+      while (std::getline(f, line)) {
+        if (line.rfind("State:", 0) == 0 || line.rfind("SigPnd:", 0) == 0 || line.rfind("ShdPnd:", 0) == 0) {
+          state += " " + line;
+        }
+      }
+    }
+    diverge(strprintf("the recording has thread %u ending here, but it is still running (%d:%s)", rec, t,
+                      state.c_str()));
     return false;
   }
 
@@ -2194,18 +2227,22 @@ struct ReplaySession::Impl {
   }
 
   // Signals pending for any thread of the program, other than the kernel's
-  // SIGCHLD (which the replay drops). A fork does not copy them.
+  // SIGCHLD (which the replay drops). A fork does not copy them. Also true if
+  // the thread is not sitting in a ptrace stop (killed meanwhile, say): it
+  // cannot be copied, and probing it would collect its exit status.
   bool signals_pending(pid_t tid) const {
     std::ifstream f(strprintf("/proc/%d/status", tid));
     std::string line;
+    bool traced_stop = false;
     while (std::getline(f, line)) {
+      if (line.rfind("State:", 0) == 0) traced_stop = line.find("t (tracing stop)") != std::string::npos;
       if (line.rfind("SigPnd:", 0) == 0 || line.rfind("ShdPnd:", 0) == 0) {
         uint64_t bits = strtoull(line.c_str() + 7, nullptr, 16);
         bits &= ~(1ull << (SIGCHLD - 1));
         if (bits) return true;
       }
     }
-    return false;
+    return !traced_stop;
   }
 
   void take_checkpoint() {
@@ -2419,6 +2456,11 @@ struct ReplaySession::Impl {
   // watchpoints met before `m` are recorded in order.
   bool run_to_moment(const Moment& m, std::vector<Hit>* hits) {
     BpMode mode = hits ? BpMode::kCollect : BpMode::kIgnore;
+    struct Target {
+      size_t& at;
+      Target(size_t& a, size_t i) : at(a) { at = i; }
+      ~Target() { at = kNoEvent; }
+    } target(moment_event, m.at_end ? kNoEvent : m.event);
     for (int guard = 0; guard < 100000000; ++guard) {
       if (diverged) return false;
       if (exited) return m.at_end;
@@ -2720,6 +2762,7 @@ struct ReplaySession::Impl {
 
   Stop reverse_cont() {
     if (!reverse_ok) return {Stop::kDiverged, 0, 0, "going backwards needs checkpoints and the hardware branch counter"};
+    if (diverged) return finish();  // from a diverged replay there is no "now" to go back from
     Moment target = moment();
     int ci = checkpoint_before(target, /*or_equal=*/false);
     if (ci < 0) return restart();
@@ -2755,6 +2798,7 @@ struct ReplaySession::Impl {
 
   Stop reverse_step() {
     if (!reverse_ok) return {Stop::kDiverged, 0, 0, "going backwards needs checkpoints and the hardware branch counter"};
+    if (diverged) return finish();
     Moment target = moment();
     if (same_moment(checkpoints[0].moment, target)) return {Stop::kStart, 0, 0, ""};
     int ci = checkpoint_before(target, /*or_equal=*/false);

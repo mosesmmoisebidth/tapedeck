@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(tapedeck
-  VERSION 0.0.1
+  VERSION 0.1.0
   DESCRIPTION "Time-travel debugger for x86-64 Linux"
   LANGUAGES C CXX ASM)
 
@@ -52,6 +52,7 @@ foreach(prog hello rdtsc files loop random clock pid crash alarm watch)
   set_target_properties(td_test_${prog} PROPERTIES
     OUTPUT_NAME ${prog}
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_compile_options(td_test_${prog} PRIVATE -g)  # they are debugging targets, in every build type
 endforeach()
 # The time-travel test wants plain, unoptimised code with debug info.
 target_compile_options(td_test_watch PRIVATE -O0 -g)

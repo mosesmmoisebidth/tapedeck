@@ -1,0 +1,144 @@
+# tapedeck roadmap
+
+tapedeck records a Linux x86-64 program while it runs, replays that run exactly, and lets you
+step backwards through it in a normal debugger. The program crashes, you type
+`reverse-continue`, and you land on the line that wrote the bad value.
+
+This file is the plan. Each phase ends with a test that proves it works, and nothing is called
+done until that test passes in CI or on the bench machine.
+
+## How record and replay work
+
+A program only learns about the outside world in two ways: system calls (files, network,
+clock, random numbers) and a few CPU instructions that read the machine (`rdtsc`, `cpuid`).
+Everything else it does is pure computation, and pure computation is deterministic.
+
+**Record.** tapedeck runs the program under `ptrace`. Every system call result, and every byte
+the kernel writes into the program's memory, goes into the trace. `rdtsc` is made to trap
+(`prctl(PR_SET_TSC, PR_TSC_SIGSEGV)`), so tapedeck sees and stores every clock read. Address
+space randomisation is turned off so pointers are the same on every run.
+
+**Replay.** tapedeck starts the same program again. When it makes a system call, tapedeck
+cancels the real call and writes back the saved result. The program sees exactly the same
+inputs, so it walks exactly the same path, instruction for instruction.
+
+**Replay is often faster than the original run.** Sleeps, network waits and slow disk reads
+come back instantly from the trace.
+
+**Exact moments.** The CPU's hardware counter of retired conditional branches ("ticks"),
+together with the registers, names any point in the run precisely. To stop on an exact
+instruction, tapedeck programs the counter to interrupt a little before the target, then
+single-steps the last few instructions.
+
+**Going backwards.** A CPU cannot run in reverse. During replay tapedeck keeps snapshots of the
+process, made with `fork` (copy-on-write, so they are cheap). To reach an earlier moment, it
+resumes the nearest snapshot before that moment and runs forward to the exact tick.
+`reverse-continue` runs forward from a snapshot and remembers the last breakpoint or watchpoint
+hit before "now", then goes there.
+
+## The UI
+
+No new debugger to learn. tapedeck speaks the GDB remote protocol, including the reverse
+execution packets (`bs`, `bc`), so existing tools work on top of it:
+
+- **gdb**: `reverse-step`, `reverse-next`, `reverse-finish`, `reverse-continue`, and
+  `watch -l x` followed by `reverse-continue` to find who last wrote `x`.
+- **VS Code**: through the C/C++ extension's gdb remote mode, or Midas (a VS Code adapter built
+  for rr-style reverse debugging). Seer (a Qt gdb GUI with a reverse mode) and gdbgui also
+  work over the same protocol. Phase 5 tests each one and documents the best setup.
+- **Timeline**: `tapedeck export` writes the trace in the Chrome trace event format, which
+  opens in the Perfetto UI (ui.perfetto.dev). It runs in the browser and handles millions of
+  events: every system call, signal, clock read and snapshot, per thread, on a zoomable
+  timeline.
+
+## Phases
+
+### Phase 0: environment check
+`tapedeck envcheck` finds the right branch counter for the CPU by calibrating every candidate
+against a hand-written assembly loop with an exactly known number of branches, and checks the
+count is identical across runs. It also checks ptrace, `rdtsc` trapping and CPUID faulting.
+**Done when:** it picks `0x5111c4` on Tiger Lake and reports the count as deterministic.
+
+### Phase 1: tracer and recorder
+Spawn the program under ptrace with ASLR off. Log every system call with its arguments, path
+strings and result. Trap and emulate `rdtsc`/`rdtscp`. Stamp each event with ticks. Binary
+trace format, `tapedeck dump`, `tapedeck bench`.
+**Done when:** two recordings of a deterministic program produce identical event streams,
+ticks included.
+
+### Phase 2: replay
+Emulate system calls from the trace: cancel the real call, write back the result and every
+byte of memory it changed. Really perform the calls that shape the address space (`mmap`,
+`brk`, `mprotect`, `munmap`), mapping saved copies of files. Fix the remaining sources of
+difference: restore the `AT_RANDOM` bytes, disable `rseq`, patch the vDSO so clock calls
+become real (recorded) system calls. A divergence detector compares every system call and
+register set to the trace and reports the first mismatch.
+**Done when:** `date`, a program reading `/dev/urandom` and a program reading the clock a
+million times replay with identical output, 1,000 replays in a row.
+
+### Phase 3: exact positions and signals
+Record asynchronous signals at (ticks, instruction pointer, registers). In replay, use the
+counter's overflow interrupt plus single-stepping to deliver each signal at the same
+instruction. CPUID faulting so `cpuid` results are recorded too.
+**Done when:** a program driven by a `SIGALRM` timer replays with every signal landing on the
+same instruction (register hash match).
+
+### Phase 4: going backwards
+Fork snapshots, created by injecting a small hand-written assembly stub into the tracee.
+`reverse-step`, `reverse-next`, `reverse-finish`, `reverse-continue`. Hardware watchpoints
+(debug registers DR0 to DR3) for "who wrote this value".
+**Done when:** the crash demo goes from the crash back to the line that wrote the bad value.
+
+### Phase 5: GDB server and UIs (release v0.1.0)
+GDB remote protocol server: target description, registers, memory, breakpoints, watchpoints,
+`vCont`, `bs`/`bc`. Test gdb, VS Code and Seer end to end.
+**Done when:** a full reverse debugging session works in VS Code with stack and locals.
+
+### Phase 6: timeline (release v0.2.0)
+Perfetto export and recording statistics.
+
+### Phase 7: threads (release v0.3.0)
+Run all threads on one core, record each thread switch at a tick count, replay the same
+interleaving. Demo: a data race that loses an order once in 100 runs is recorded once and then
+replays every time.
+
+### Phase 8: speed (release v1.0.0)
+A seccomp-bpf filter plus a small library loaded into the program, so common system calls are
+recorded inside the process without a ptrace stop (the syscall buffering idea from rr).
+Published benchmarks against native runs and against rr.
+
+### Phase 9: release polish
+Static binaries, a `.deb`, an install script, docs, the demo GIF and a write-up.
+
+## No-PMU mode
+
+rr refuses to run without hardware performance counters, which rules out many VMs and CI
+runners. tapedeck falls back instead: ticks are off, and asynchronous signals and thread
+switches are only allowed at system call boundaries, in both record and replay, so the two
+still match. It is slower for some programs, but it runs in CI and in VMs.
+
+## The demo
+
+`examples/strategy`: a toy market maker reads a market data tape, timestamps with `rdtsc`, and
+at 10:31:07 sends an order at a nonsense price. Record it once. In replay:
+`watch -l order.price`, then `reverse-continue`, and gdb stops on the line that priced off a
+stale quote. About 20 seconds as a GIF.
+
+## Headline numbers
+
+Measured and published with the machine and the date:
+
+- recording overhead (times slower than native) on a benchmark set
+- replay time compared to the original run
+- trace size per second of recording
+- time for `reverse-continue` to find a write 10 seconds back
+
+## Releases
+
+GitHub Releases with `tapedeck-<version>-x86_64-linux.tar.gz`, a `.deb`, `SHA256SUMS` and
+notes for each version. CI builds and tests every push.
+
+## Scope
+
+x86-64 Linux only. Not planned for now: memory shared with processes outside the recording,
+`io_uring`, GPU drivers, programs that use ptrace themselves.

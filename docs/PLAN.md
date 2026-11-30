@@ -114,7 +114,7 @@ Perfetto export and recording statistics.
 **Done.** `tapedeck export [-o FILE] [TRACE_DIR]` writes Trace Event JSON (Perfetto UI,
 chrome://tracing): a lane per thread, an instant marker per event (category: system call, in
 process system call, signal, clock read, thread, process; arguments: event number, the full
-formatted event, the thread's branch count) and an "running" bar per stretch on the CPU. Time
+formatted event, the thread's branch count) and a "running" bar per stretch on the CPU. Time
 axis: a program-wide branch clock, built by adding each thread's branch increments in
 execution order (valid because threads run one at a time); event numbers without a counter.
 Recording statistics are in `tapedeck dump --summary` and the meta file (including how many

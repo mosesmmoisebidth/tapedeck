@@ -62,6 +62,8 @@ class DebugInfo {
   // Statement start addresses in the function containing `pc`.
   std::vector<uint64_t> function_statements(uint64_t pc) const;
   bool function_range(uint64_t pc, uint64_t* lo, uint64_t* hi, std::string* name) const;
+  uint64_t function_address(const std::string& name) const;  // 0 if unknown
+  uint64_t breakpoint_address(const std::string& function) const;  // after the prologue
   std::string symbolize(uint64_t addr) const;  // "apply+0x8", "libc.so.6!puts+0x1a"
 
   std::vector<VarInfo> variables_at(uint64_t pc) const;  // parameters and locals in scope

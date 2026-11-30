@@ -27,6 +27,13 @@ class App {
   bool animating() const;  // keep redrawing (busy, or something just changed)
   std::string title() const;
 
+  // Scripted runs (for tests and screenshots): commands such as "bp=apply",
+  // "cont", "rcont", "step", "rstep", "next", "prev", "end", "restart",
+  // "event=12", "who=balance", "frame=1". When the script is done and the
+  // screen has settled, script_done() turns true.
+  void set_script(const std::vector<std::string>& cmds);
+  bool script_done() const;
+
  private:
   enum class Icon { kRestart, kReverseCont, kPrevLine, kReverseStep, kStep, kNextLine, kCont, kEnd };
   struct Token {
@@ -52,6 +59,13 @@ class App {
   void memory_window();
   void output_window();
   void load_source(const std::string& file);
+  void step_script();
+
+  std::vector<std::string> script_;
+  size_t script_pos_ = 0;
+  bool scripted_ = false;
+  uint64_t script_wait_serial_ = 0;
+  int script_settle_ = 0;
 
   Engine& eng_;
   Fonts fonts_;

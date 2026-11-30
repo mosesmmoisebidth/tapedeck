@@ -1,6 +1,12 @@
 // tapedeck: time-travel debugger for x86-64 Linux.
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <string>
+#include <vector>
 
 #include "commands.hpp"
 #include "recorder.hpp"
@@ -19,6 +25,8 @@ void usage(FILE* f) {
           "             run the recording again, exactly (default: the latest recording)\n"
           "  dump [--summary] [TRACE_DIR]\n"
           "             print a trace (default: the latest recording)\n"
+          "  studio [TRACE_DIR]\n"
+          "             open a recording in tapedeck studio, the desktop debugger\n"
           "  bench [-n RUNS] [--] PROGRAM [ARGS...]\n"
           "             measure recording overhead against a native run\n"
           "  envcheck   check this machine: ptrace, rdtsc trapping, branch counter\n"
@@ -135,6 +143,23 @@ int main(int argc, char** argv) {
   if (cmd == "dump") return td::cmd_dump(sub_argc, sub_argv);
   if (cmd == "bench") return td::cmd_bench(sub_argc, sub_argv);
   if (cmd == "envcheck") return td::cmd_envcheck();
+  if (cmd == "studio") {
+    // tapedeck-studio lives next to tapedeck (installed) or in studio/ (build tree).
+    std::error_code ec;
+    std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+    for (const char* rel : {"tapedeck-studio", "studio/tapedeck-studio"}) {
+      std::filesystem::path p = self / rel;
+      if (access(p.c_str(), X_OK) != 0) continue;
+      std::vector<char*> args{const_cast<char*>(p.c_str())};
+      for (int i = 0; i < sub_argc; ++i) args.push_back(sub_argv[i]);
+      args.push_back(nullptr);
+      execv(p.c_str(), args.data());
+      fprintf(stderr, "tapedeck: cannot start %s: %s\n", p.c_str(), strerror(errno));
+      return 1;
+    }
+    fprintf(stderr, "tapedeck: tapedeck studio is not built (it needs SDL2, OpenGL and libdw)\n");
+    return 1;
+  }
   if (cmd == "version" || cmd == "--version") {
     printf("tapedeck %s\n", TAPEDECK_VERSION);
     return 0;

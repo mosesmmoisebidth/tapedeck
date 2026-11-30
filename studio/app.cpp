@@ -347,8 +347,13 @@ void App::status_bar() {
       ImGui::PopStyleColor();
     }
     if (snap_.ready) {
-      std::string right = td::strprintf("%zu checkpoints   %zu breakpoints   %zu watchpoints   last move %.1f ms",
-                                        snap_.checkpoints, snap_.breakpoints.size(), snap_.watches.size(), snap_.op_ms);
+      auto count = [](size_t n, const char* one, const char* many) {
+        return td::strprintf("%zu %s", n, n == 1 ? one : many);
+      };
+      std::string right = count(snap_.checkpoints, "checkpoint", "checkpoints") + "   " +
+                          count(snap_.breakpoints.size(), "breakpoint", "breakpoints") + "   " +
+                          count(snap_.watches.size(), "watchpoint", "watchpoints") +
+                          td::strprintf("   last move %.1f ms", snap_.op_ms);
       float w = ImGui::CalcTextSize(right.c_str()).x;
       ImGui::SameLine(ImGui::GetWindowWidth() - w - 14);
       ImGui::PushStyleColor(ImGuiCol_Text, pal::v4(pal::kMuted));
@@ -687,10 +692,12 @@ void App::disasm_window() {
       float row_w = std::max(ImGui::GetContentRegionAvail().x, ImGui::GetWindowWidth());
       bool is_pc = in.addr == pc;
       bool has_bp = snap_.breakpoints.count(in.addr) != 0;
+      bool wrote = snap_.wrote_at && in.addr + in.len == snap_.wrote_at;
       if (is_pc) {
         dl->AddRectFilled(p, ImVec2(p.x + row_w, p.y + lh), pal::kAmberSoft);
         if (scroll_disasm_) ImGui::SetScrollHereY(0.4f);
       }
+      if (wrote) dl->AddRect(p, ImVec2(p.x + row_w, p.y + lh), pal::kAmber, 3, 0, 1.5f);
       ImGui::PushID(i);
       ImGui::InvisibleButton("##g", ImVec2(gutter, lh));
       if (ImGui::IsItemClicked()) post(Cmd::kToggleBreakpoint, in.addr);
@@ -719,6 +726,11 @@ void App::disasm_window() {
           dl->AddText(ImVec2(x, p.y + 1), pal::kMuted, note.c_str());
           x += ImGui::CalcTextSize(note.c_str()).x;
         }
+      }
+      if (wrote) {
+        const char* tag = "  this instruction wrote it";
+        dl->AddText(ImVec2(x, p.y + 1), pal::kAmber, tag);
+        x += ImGui::CalcTextSize(tag).x;
       }
       ImGui::SetCursorScreenPos(ImVec2(p.x + gutter, p.y));
       ImGui::Dummy(ImVec2(x - p.x - gutter + 20, lh));
@@ -788,7 +800,7 @@ void App::variables_window() {
     ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 1.0f);
     ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 1.3f);
     ImGui::TableSetupColumn("type", ImGuiTableColumnFlags_WidthStretch, 0.9f);
-    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 150);
+    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 205);
     ImGui::TableHeadersRow();
     for (size_t i = 0; i < vars.size(); ++i) {
       const VarValue& v = vars[i];
@@ -910,8 +922,76 @@ void App::output_window() {
   ImGui::End();
 }
 
+void App::set_script(const std::vector<std::string>& cmds) {
+  script_ = cmds;
+  script_pos_ = 0;
+  scripted_ = true;
+}
+
+bool App::script_done() const { return scripted_ && script_pos_ >= script_.size() && script_settle_ >= 20; }
+
+void App::step_script() {
+  if (!scripted_ || !snap_.ready) return;
+  if (serial_ < script_wait_serial_ || snap_.busy) return;  // the last command has not finished
+  if (script_pos_ >= script_.size()) {
+    ++script_settle_;
+    return;
+  }
+  std::string c = script_[script_pos_++];
+  std::string arg;
+  size_t eq = c.find('=');
+  if (eq != std::string::npos) {
+    arg = c.substr(eq + 1);
+    c = c.substr(0, eq);
+  }
+  Command cmd;
+  if (c == "cont") cmd.cmd = Cmd::kCont;
+  else if (c == "rcont") cmd.cmd = Cmd::kReverseCont;
+  else if (c == "step") cmd.cmd = Cmd::kStep;
+  else if (c == "rstep") cmd.cmd = Cmd::kReverseStep;
+  else if (c == "next") cmd.cmd = Cmd::kNextLine;
+  else if (c == "prev") cmd.cmd = Cmd::kPrevLine;
+  else if (c == "end") cmd.cmd = Cmd::kToEnd;
+  else if (c == "restart") cmd.cmd = Cmd::kRestart;
+  else if (c == "event") {
+    cmd.cmd = Cmd::kRunToEvent;
+    cmd.a = strtoull(arg.c_str(), nullptr, 10);
+  } else if (c == "frame") {
+    cmd.cmd = Cmd::kSelectFrame;
+    cmd.a = strtoull(arg.c_str(), nullptr, 10);
+  } else if (c == "bp") {
+    cmd.cmd = Cmd::kToggleBreakpoint;
+    cmd.a = eng_.debug().breakpoint_address(arg);
+    if (!cmd.a) cmd.a = strtoull(arg.c_str(), nullptr, 16);
+  } else if (c == "who" || c == "watch") {
+    cmd.cmd = c == "who" ? Cmd::kWhoWrote : Cmd::kToggleWatch;
+    for (const auto* list : {&snap_.locals, &snap_.globals}) {
+      for (const VarValue& v : *list) {
+        if (v.info.name == arg && cmd.a == 0) {
+          cmd.a = v.addr;
+          cmd.b = v.info.size;
+          cmd.label = v.info.name;
+        }
+      }
+    }
+    for (const VarInfo& v : eng_.debug().globals()) {  // also after the end, when no frame exists
+      if (v.name == arg && cmd.a == 0) {
+        cmd.a = v.addr;
+        cmd.b = v.size;
+        cmd.label = v.name;
+      }
+    }
+    if (!cmd.a) return;
+  } else {
+    return;
+  }
+  eng_.post(cmd);
+  script_wait_serial_ = serial_ + 2;  // every command publishes "busy" and then its result
+}
+
 void App::frame() {
   refresh();
+  step_script();
   shortcuts();
   toolbar();
   status_bar();

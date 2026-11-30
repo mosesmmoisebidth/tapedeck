@@ -345,6 +345,10 @@ void Engine::execute(const Command& c) {
   out_event_ = SIZE_MAX;
   td::Stop st;
   bool moved = true;
+  if (c.cmd != Cmd::kToggleBreakpoint && c.cmd != Cmd::kToggleWatch && c.cmd != Cmd::kMemoryView &&
+      c.cmd != Cmd::kSelectFrame) {
+    wrote_at_ = 0;
+  }
   switch (c.cmd) {
     case Cmd::kCont: st = s.cont(); break;
     case Cmd::kReverseCont: st = s.reverse_cont(); break;
@@ -399,11 +403,16 @@ void Engine::execute(const Command& c) {
         if (debug_.lookup(r.rip, &loc)) {
           where += td::strprintf(" (%s:%d)", loc.file.substr(loc.file.find_last_of('/') + 1).c_str(), loc.line);
         }
-        status_ = c.label + " was last written here, in " + where;
+        int64_t value = 0;
+        int n = static_cast<int>(c.b);
+        s.read_memory(c.a, &value, static_cast<size_t>(n));
+        if (n < 8) value = (value << (64 - 8 * n)) >> (64 - 8 * n);  // sign-extend
+        status_ = td::strprintf("%s was last written here (it became %lld), in ", c.label.c_str(),
+                                static_cast<long long>(value)) + where;
         status_error_ = false;
         selected_frame_ = 0;
-        if (st.kind != td::Stop::kDiverged) have_last_ = false;
         moved = false;  // keep the message
+        wrote_at_ = r.rip;
         break;
       }
       status_ = st.kind == td::Stop::kStart ? "Nothing wrote " + c.label + " between the start and here"
@@ -434,6 +443,7 @@ void Engine::fill(Snapshot& s) {
   s.ready = true;
   s.status = status_;
   s.status_is_error = status_error_;
+  s.wrote_at = wrote_at_;
   s.moment = ses.moment();
   s.at_end = ses.at_end();
   s.diverged = ses.diverged();

@@ -52,5 +52,5 @@ add_executable(tapedeck-studio
   theme.cpp
   ${TD_FONT_CPP})
 target_include_directories(tapedeck-studio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIBDW_INCLUDE_DIRS})
-target_link_libraries(tapedeck-studio PRIVATE tapedeck_core imgui Zydis ${LIBDW_LIBRARIES} pthread)
+target_link_libraries(tapedeck-studio PRIVATE tapedeck_core imgui Zydis ${LIBDW_LIBRARIES} z pthread)
 target_compile_options(tapedeck-studio PRIVATE -Wall -Wextra)

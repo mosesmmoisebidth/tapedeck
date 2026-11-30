@@ -333,10 +333,15 @@ struct DebugInfo::Impl {
     bool ok = false;
     Dwarf_Op* ops = nullptr;
     size_t nops = 0;
-    if (dwarf_frame_cfa(frame, &ops, &nops) == 0 && nops >= 1 && ops[0].atom >= DW_OP_breg0 &&
-        ops[0].atom <= DW_OP_breg31) {
+    if (dwarf_frame_cfa(frame, &ops, &nops) == 0 && nops >= 1) {
+      // libdw encodes "register + offset" as DW_OP_bregx (number = register,
+      // number2 = offset); a plain DW_OP_bregN can appear too.
       uint64_t base = 0;
-      if (dwarf_reg(r, ops[0].atom - DW_OP_breg0, &base)) {
+      if (ops[0].atom == DW_OP_bregx && dwarf_reg(r, static_cast<int>(ops[0].number), &base)) {
+        *cfa = base + ops[0].number2;
+        ok = true;
+      } else if (ops[0].atom >= DW_OP_breg0 && ops[0].atom <= DW_OP_breg31 &&
+                 dwarf_reg(r, ops[0].atom - DW_OP_breg0, &base)) {
         *cfa = base + ops[0].number;
         ok = true;
       }
@@ -412,13 +417,32 @@ uint64_t DebugInfo::line_address(const std::string& file, int line) const {
 }
 
 std::vector<std::pair<int, uint64_t>> DebugInfo::file_lines(const std::string& file) const {
-  std::map<int, uint64_t> best;
+  std::map<int, std::vector<uint64_t>> addrs;
   for (const LineRow& r : impl_->lines) {
     if (!r.stmt || r.end || impl_->files[static_cast<size_t>(r.file)] != file) continue;
-    auto it = best.find(r.line);
-    if (it == best.end() || r.addr < it->second) best[r.line] = r.addr;
+    addrs[r.line].push_back(r.addr);
   }
-  return {best.begin(), best.end()};
+  std::vector<std::pair<int, uint64_t>> out;
+  for (auto& [line, list] : addrs) {
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+    uint64_t a = list.front();
+    // On a function's opening line, break after the prologue, like gdb:
+    // before it the arguments are not in their stack slots yet.
+    const Func* f = impl_->func_for(a);
+    if (f && f->lo == a && list.size() > 1 && list[1] < f->hi) a = list[1];
+    out.push_back({line, a});
+  }
+  return out;
+}
+
+uint64_t DebugInfo::breakpoint_address(const std::string& function) const {
+  uint64_t lo = function_address(function);
+  if (!lo) return 0;
+  std::vector<uint64_t> st = function_statements(lo);
+  // The second statement of the function is the first one after the prologue.
+  if (st.size() > 1 && st[0] == lo) return st[1];
+  return lo;
 }
 
 std::vector<uint64_t> DebugInfo::function_statements(uint64_t pc) const {
@@ -451,6 +475,18 @@ bool DebugInfo::function_range(uint64_t pc, uint64_t* lo, uint64_t* hi, std::str
   *hi = end;
   *name = it->name;
   return true;
+}
+
+uint64_t DebugInfo::function_address(const std::string& name) const {
+  for (const Func& f : impl_->funcs) {
+    if (f.name == name) return f.lo;
+  }
+  for (const Module& m : impl_->modules) {
+    for (const Sym& s : m.syms) {
+      if (s.name == name) return s.addr;
+    }
+  }
+  return 0;
 }
 
 std::string DebugInfo::symbolize(uint64_t addr) const {

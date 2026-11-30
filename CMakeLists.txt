@@ -60,8 +60,7 @@ set_target_properties(td_session_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAK
 add_test(NAME smoke COMMAND bash ${CMAKE_SOURCE_DIR}/tests/smoke.sh ${CMAKE_BINARY_DIR})
 
 # tapedeck studio, the desktop UI. Needs SDL2, OpenGL and elfutils libdw.
-# Off by default while the first version is being brought up.
-option(TAPEDECK_STUDIO "Build tapedeck studio, the desktop debugger (work in progress)" OFF)
+option(TAPEDECK_STUDIO "Build tapedeck studio, the desktop debugger" ON)
 if(TAPEDECK_STUDIO)
   find_package(SDL2 QUIET)
   find_package(OpenGL QUIET)

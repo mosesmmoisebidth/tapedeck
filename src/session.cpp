@@ -1346,7 +1346,9 @@ struct ReplaySession::Impl {
     }
     Moment cur = moment();
     if (same_moment(cur, m)) return {Stop::kStep, 0, 0, ""};
-    Freeze freeze(cp_frozen);
+    // No freeze here: a seek forward into new ground should leave checkpoints
+    // behind. Callers that hold checkpoint indices (reverse_cont and friends)
+    // freeze around their own work.
     if (before(m, cur) || !before(cur, m)) {
       int ci = checkpoint_before(m, /*or_equal=*/true);
       if (ci < 0) ci = 0;

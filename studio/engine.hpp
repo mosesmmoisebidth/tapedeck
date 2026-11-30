@@ -63,6 +63,7 @@ struct Snapshot {
   std::string busy_what;
   std::string status;  // what the last operation did
   bool status_is_error = false;
+  uint64_t wrote_at = 0;  // after "who wrote it?": pc right after the writing instruction
   td::Moment moment;
   bool at_end = false;
   bool diverged = false;
@@ -136,6 +137,7 @@ class Engine {
   bool have_last_ = false;
   std::string status_;
   bool status_error_ = false;
+  uint64_t wrote_at_ = 0;
 };
 
 }  // namespace studio

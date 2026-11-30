@@ -53,6 +53,16 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 
 ## Phases
 
+Done: Phases 0 to 4 and tapedeck studio. Next: Phase 5 (gdb server), then 7 and 8.
+
+### tapedeck studio (done)
+A desktop debugger built with Dear ImGui (docking) on SDL2 and OpenGL 3, Zydis for
+disassembly and elfutils libdw for DWARF line tables, variables and call frame unwinding.
+Timeline of every event, source with breakpoints, disassembly, registers, call stack,
+variables with "who wrote it?" (hardware watchpoint plus reverse-continue), memory, output.
+The replay engine runs on a worker thread because ptrace only accepts the thread that
+attached. `--run` and `--screenshot` drive it from scripts for tests and images.
+
 ### Phase 0: environment check
 `tapedeck envcheck` finds the right branch counter for the CPU by calibrating every candidate
 against a hand-written assembly loop with an exactly known number of branches, and checks the

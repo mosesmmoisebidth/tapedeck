@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <set>
 
@@ -101,6 +102,16 @@ bool is_self_signal_call(const Event& e, uint32_t pid, int signo) {
   if (e.nr == SYS_kill || e.nr == SYS_tkill) return lo(e.args[0]) == pid && static_cast<int>(e.args[1]) == signo;
   return false;
 }
+
+// Per-thread kernel state a checkpoint must recreate for a thread that fork
+// does not copy: where the kernel writes 0 and wakes waiters when the thread
+// ends (set_tid_address / CLONE_CHILD_CLEARTID; pthread_join waits on it), and
+// its robust futex list.
+struct ThreadKernelState {
+  uint64_t clear_tid = 0;
+  uint64_t robust_head = 0;
+  uint64_t robust_len = 0;
+};
 
 bool same_moment(const Moment& a, const Moment& b) {
   if (a.at_end || b.at_end) return a.at_end == b.at_end;
@@ -169,10 +180,19 @@ struct ReplaySession::Impl {
     int inject_pending = 0;
     bool emu_entry = false;
     pid_t proc = -1;  // the process it belongs to (its first thread's id)
+    ThreadKernelState ks;
   };
   std::map<uint32_t, Parked> parked;  // keyed by the recorded thread id
   pid_t cur_proc = -1;  // the process of the current thread
   pid_t mem_proc = -1;  // the process `mem` is open on
+  ThreadKernelState cur_ks;           // the current thread's
+  std::map<pid_t, uint64_t> proc_gadget;  // each process's `syscall` gadget (vDSO stub), if not `gadget`
+  std::set<pid_t> vm_shared;          // child processes still sharing memory with their parent (vfork)
+
+  uint64_t gadget_of(pid_t proc) const {
+    auto it = proc_gadget.find(proc);
+    return it == proc_gadget.end() ? gadget : it->second;
+  }
 
   // One stop per emulated call (see resume_raw): the program runs under
   // PTRACE_SYSEMU, so the kernel stops at each call's entry and never makes
@@ -192,10 +212,34 @@ struct ReplaySession::Impl {
   uint64_t gadget = 0;  // a `syscall` instruction in the program (our vDSO stub)
   Stats stats;
 
+  // A checkpoint is a frozen copy (made with fork) of each process of the
+  // program. fork copies only the thread that calls it, so for every other
+  // thread the checkpoint keeps what it takes to recreate it in a copy: its
+  // registers (TLS base included), signal mask, kernel state and branch count.
+  struct CpThread {
+    uint32_t rec = 0;    // recorded thread id
+    int proc = -1;       // index into Checkpoint::procs; -1: the current thread's process
+    user_regs_struct regs{};  // where it resumes (a call it was about to make is made again)
+    uint64_t sigmask = 0;
+    ThreadKernelState ks;
+    uint64_t ticks = 0;
+  };
+  struct CpProc {
+    pid_t frozen = -1;   // the copy; its one thread is the carrier
+    uint32_t carrier = 0;
+    user_regs_struct carrier_regs{};
+    uint64_t gadget = 0;
+    bool leader = false;
+  };
   struct Checkpoint {
-    pid_t pid;
+    pid_t pid;  // the copy of the current thread's process
     ReplayState state;
     Moment moment;
+    std::vector<CpProc> procs;      // the program's other processes
+    std::vector<CpThread> threads;  // every thread but the current one
+    bool cur_is_leader = true;
+    uint64_t cur_gadget = 0;
+    ThreadKernelState cur_ks;
   };
   std::vector<Checkpoint> checkpoints;
   size_t last_cp_event = 0;
@@ -228,6 +272,24 @@ struct ReplaySession::Impl {
     return stop == StopKind::kSyscallEntry || stop == StopKind::kEvent || stop == StopKind::kSignal;
   }
 
+  // The current stop is the one of the next recorded event: a call's entry
+  // for a call, a signal stop for a signal or clock read. (A thread can stop
+  // for a signal the replay drops, such as the kernel's SIGCHLD, on its way to
+  // a call's entry.)
+  bool at_next_event_stop() const {
+    if (handled || !consumes_event()) return false;
+    const Event* e = peek();
+    if (!e) return false;
+    switch (e->kind) {
+      case EventKind::kSyscall: return stop == StopKind::kSyscallEntry;
+      case EventKind::kSignal:
+      case EventKind::kRdtsc: return stop == StopKind::kSignal;
+      case EventKind::kExec:
+      case EventKind::kThreadStart: return stop == StopKind::kEvent;
+      default: return true;
+    }
+  }
+
   void save_current(Parked& p) {
     p.pid = pid;
     p.counter = std::move(counter);
@@ -244,6 +306,7 @@ struct ReplaySession::Impl {
     p.inject_pending = st.inject_pending;
     p.emu_entry = emu_entry;
     p.proc = cur_proc;
+    p.ks = cur_ks;
   }
 
   void load_current(Parked& p) {
@@ -262,6 +325,7 @@ struct ReplaySession::Impl {
     st.inject_pending = p.inject_pending;
     emu_entry = p.emu_entry;
     cur_proc = p.proc;
+    cur_ks = p.ks;
     // Another process: its own memory.
     if (cur_proc != mem_proc && pid > 0) {
       if (mem.open(pid)) {
@@ -600,6 +664,9 @@ struct ReplaySession::Impl {
   bool is_checkpoint(pid_t p) const {
     for (const Checkpoint& c : checkpoints) {
       if (c.pid == p) return true;
+      for (const CpProc& q : c.procs) {
+        if (q.frozen == p) return true;
+      }
     }
     return false;
   }
@@ -633,12 +700,15 @@ struct ReplaySession::Impl {
     leader = -1;
     cur_proc = -1;
     mem_proc = -1;
+    cur_ks = ThreadKernelState{};
+    proc_gadget.clear();
+    vm_shared.clear();
     mem.close();
   }
 
   void shutdown() {
     kill_active();
-    for (const Checkpoint& c : checkpoints) kill_process(c.pid);
+    for (const Checkpoint& c : checkpoints) kill_checkpoint(c);
     checkpoints.clear();
   }
 
@@ -705,9 +775,12 @@ struct ReplaySession::Impl {
     deliver = 0;
   }
 
-  // Runs the replay logic for the current stop, once.
+  // Runs the replay logic for the current stop, once. The stop of the event
+  // a run_to_event() is heading for is left as it is, even when it arrives
+  // with a thread switch (a thread parked at that call's entry).
   void handle() {
     if (handled) return;
+    if (st.pos == stop_at_event && at_next_event_stop()) return;
     // At the entry of a system call where the recording switched threads
     // (the call may block): this thread waits here, with the call not yet
     // made, and the thread of the next event runs. The call itself is
@@ -813,6 +886,15 @@ struct ReplaySession::Impl {
     p.proc = new_process ? c : cur_proc;
     p.stop = StopKind::kSignal;  // its first SIGSTOP; resuming discards it
     p.handled = true;
+    if (st.pending != kNoEvent) {
+      const Event& call = ev[st.pending];
+      uint64_t flags = call.nr == SYS_clone ? call.args[0] : 0;
+      if (flags & CLONE_CHILD_CLEARTID) p.ks.clear_tid = call.args[3];
+      if (new_process) {
+        proc_gadget[c] = gadget_of(cur_proc);  // the same program until it execs
+        if (call.nr == SYS_vfork || (flags & CLONE_VM)) vm_shared.insert(c);
+      }
+    }
     if (ticks_checked) p.counter.open(c, ticks_config, /*enable_on_exec=*/false);
     parked[e->tid] = std::move(p);
   }
@@ -825,13 +907,23 @@ struct ReplaySession::Impl {
   // (Processing one can switch threads, and the new current thread may be
   // parked at a stop of its own, such as the entry of a blocking call.)
   void handle_all() {
-    for (int guard = 0; guard < 100000 && !handled && !diverged && !exited; ++guard) handle();
+    for (int guard = 0; guard < 100000 && !handled && !diverged && !exited; ++guard) {
+      if (st.pos == stop_at_event && at_next_event_stop()) break;
+      handle();
+    }
   }
+
+  size_t stop_at_event = kNoEvent;  // see handle()
+  bool reached_stop_event = false;
 
   bool prepare(BpMode mode, std::vector<Hit>* hits, Stop* bp_stop) {
     for (int guard = 0; guard < 1000000; ++guard) {
       handle_all();
       if (diverged || exited) return false;
+      if (st.pos == stop_at_event && at_next_event_stop()) {
+        reached_stop_event = true;  // arrived with a switch: do not run on
+        return false;
+      }
       const Event* e = peek();
       // Another thread or process ends here: killed while parked (SIGKILL
       // from the current thread, made for real).
@@ -1398,6 +1490,7 @@ struct ReplaySession::Impl {
       for (const auto& d : dying) {
         if (d.first != cur_tid) parked.erase(d.first);
       }
+      if (child_ends) forget_process(cur_proc);
       drop_current_and_switch();
       return;
     }
@@ -1410,6 +1503,12 @@ struct ReplaySession::Impl {
         diverge("cannot patch a libc system call site");
         return;
       }
+    }
+    // Kernel state a checkpoint has to recreate for this thread.
+    if (e->nr == SYS_set_tid_address) cur_ks.clear_tid = e->args[0];
+    if (e->nr == SYS_set_robust_list && e->ret == 0) {
+      cur_ks.robust_head = e->args[0];
+      cur_ks.robust_len = e->args[1];
     }
     st.pending = idx;
     st.pending_mode = mode;
@@ -1506,11 +1605,14 @@ struct ReplaySession::Impl {
     }
     st.pos++;
     std::string err;
-    uint64_t child_gadget = 0;  // checkpoints use the gadget of the first process only
+    uint64_t child_gadget = 0;
     if (patch_vdso(pid, mem, &err, cur_proc == leader ? &gadget : &child_gadget) < 0) {
       diverge("cannot patch the vDSO: " + err);
       return;
     }
+    if (cur_proc != leader) proc_gadget[cur_proc] = child_gadget;
+    vm_shared.erase(cur_proc);  // a vfork child has its own memory now
+    cur_ks = ThreadKernelState{};  // exec clears both
     if (const Blob* b = e->find_blob(BlobTag::kAtRandom)) {
       auto auxv = read_auxv(pid);
       auto it = auxv.find(AT_RANDOM);
@@ -1649,8 +1751,14 @@ struct ReplaySession::Impl {
     for (const auto& d : dying) {
       if (d.first != cur_tid) parked.erase(d.first);
     }
+    forget_process(cur_proc);
     drop_current_and_switch();
     return deliver;
+  }
+
+  void forget_process(pid_t proc) {
+    vm_shared.erase(proc);
+    proc_gadget.erase(proc);
   }
 
   // The recording has a parked thread end here (killed by another thread or
@@ -1663,7 +1771,11 @@ struct ReplaySession::Impl {
       int s = 0;
       pid_t w = waitpid(t, &s, __WALL | WNOHANG);
       if (w == t && (WIFEXITED(s) || WIFSIGNALED(s))) {
+        pid_t proc = it->second.proc;
         parked.erase(it);
+        bool others = proc == cur_proc;
+        for (const auto& [r, p] : parked) others = others || p.proc == proc;
+        if (!others) forget_process(proc);
         return true;
       }
       if (w == t && WIFSTOPPED(s)) ptrace(PTRACE_CONT, t, nullptr, nullptr);
@@ -1763,15 +1875,56 @@ struct ReplaySession::Impl {
   // `child_regs`.
   std::string inject_error;
 
-  pid_t inject_fork(pid_t p, const user_regs_struct& p_regs, const user_regs_struct& child_regs) {
+  pid_t inject_fork(pid_t p, const user_regs_struct& p_regs, const user_regs_struct& child_regs, uint64_t via = 0) {
+    return inject_clone(p, p_regs, child_regs, CLONE_PARENT | SIGCHLD, 0, via ? via : gadget);
+  }
+
+  // A new thread in the stopped thread `p`'s process (CLONE_THREAD), with
+  // registers `child_regs` and, if `ctid`, the address the kernel clears and
+  // wakes when the thread ends (what pthread_join waits on).
+  pid_t inject_thread(pid_t p, const user_regs_struct& p_regs, const user_regs_struct& child_regs, uint64_t ctid,
+                      uint64_t via) {
+    uint64_t flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+    if (ctid) flags |= CLONE_CHILD_CLEARTID;
+    return inject_clone(p, p_regs, child_regs, flags, ctid, via);
+  }
+
+  // Makes the stopped thread `p` run one system call at the `syscall`
+  // instruction `via` and returns its result; `p` then gets `back` as its
+  // registers. `p` must not be at a system call entry.
+  bool inject_syscall(pid_t p, const user_regs_struct& back, uint64_t via, long nr, uint64_t a0, uint64_t a1,
+                      int64_t* result = nullptr) {
+    user_regs_struct r = back;
+    r.rip = via;
+    r.rax = static_cast<uint64_t>(nr);
+    r.rdi = a0;
+    r.rsi = a1;
+    r.orig_rax = ~0ull;
+    int s = 0;
+    if (!set_regs(p, r)) return false;
+    for (int stops = 0; stops < 2;) {  // its entry, then its exit
+      if (ptrace(PTRACE_SYSCALL, p, nullptr, nullptr) != 0 || waitpid(p, &s, __WALL) != p || !WIFSTOPPED(s)) {
+        return false;
+      }
+      if (WSTOPSIG(s) == kSyscallStopSig) ++stops;
+    }
+    user_regs_struct out{};
+    get_regs(p, &out);
+    if (result) *result = static_cast<int64_t>(out.rax);
+    return set_regs(p, back);
+  }
+
+  pid_t inject_clone(pid_t p, const user_regs_struct& p_regs, const user_regs_struct& child_regs, uint64_t flags,
+                     uint64_t ctid, uint64_t via) {
+    const int want_event = (flags & CLONE_THREAD) ? PTRACE_EVENT_CLONE : PTRACE_EVENT_FORK;
     user_regs_struct r = p_regs;
-    r.rip = gadget;
+    r.rip = via;
     r.rax = SYS_clone;
-    r.rdi = CLONE_PARENT | SIGCHLD;  // flags
-    r.rsi = 0;                       // same stack, like fork
-    r.rdx = 0;
-    r.r10 = 0;
-    r.r8 = 0;
+    r.rdi = flags;
+    r.rsi = 0;     // same stack (a new thread gets its own registers before it runs)
+    r.rdx = 0;     // parent_tid
+    r.r10 = ctid;  // child_tid
+    r.r8 = 0;      // tls (a new thread gets fs_base with its registers)
     r.orig_rax = ~0ull;  // not inside a system call: no restart logic
     int s = 0;
     unsigned long child = 0;
@@ -1794,8 +1947,7 @@ struct ReplaySession::Impl {
     if (ptrace(PTRACE_SYSCALL, p, nullptr, nullptr) != 0 || !wait_p() || WSTOPSIG(s) != kSyscallStopSig) {
       return fail("waiting for the fork's entry");
     }
-    if (ptrace(PTRACE_SYSCALL, p, nullptr, nullptr) != 0 || !wait_p() ||
-        (s >> 8) != (SIGTRAP | (PTRACE_EVENT_FORK << 8))) {
+    if (ptrace(PTRACE_SYSCALL, p, nullptr, nullptr) != 0 || !wait_p() || (s >> 8) != (SIGTRAP | (want_event << 8))) {
       return fail("waiting for the fork event");
     }
     ptrace(PTRACE_GETEVENTMSG, p, nullptr, &child);
@@ -1810,13 +1962,74 @@ struct ReplaySession::Impl {
   }
 
   void maybe_checkpoint() {
-    // fork copies only the calling thread, so checkpoints are taken while
-    // the program has a single thread. Later moments are reached from the
-    // last such checkpoint by running forward.
-    if (!reverse_ok || cp_frozen || exited || diverged || !parked.empty()) return;
+    if (!reverse_ok || cp_frozen || exited || diverged) return;
     if (!checkpoints.empty() && st.pos < last_cp_event + opt.checkpoint_every) return;
     if (const Event* e = peek(); e && e->kind == EventKind::kSignal) return;
+    // Every other thread must be somewhere its registers fully describe: at a
+    // stop already dealt with, or at the entry of a call it has yet to make
+    // (it is recreated to make the call again). A vfork child still shares
+    // its parent's memory, which separate copies cannot.
+    if (!vm_shared.empty()) return;
+    static const bool single_only = env_flag("TAPEDECK_SINGLE_THREAD_CHECKPOINTS");
+    if (single_only && !parked.empty()) return;
+    for (const auto& [rec, p] : parked) {
+      if (p.pending != kNoEvent || p.deliver != 0 || p.inject_pending != 0) return;
+      if (!p.handled && p.stop != StopKind::kSyscallEntry) return;
+      if (signals_pending(p.pid)) return;
+    }
+    if (!parked.empty() && signals_pending(pid)) return;
     take_checkpoint();
+  }
+
+  void kill_checkpoint(const Checkpoint& c) {
+    kill_process(c.pid);
+    for (const CpProc& q : c.procs) kill_process(q.frozen);
+  }
+
+  // Makes a frozen copy of the process of a parked thread stopped at the
+  // entry of a call it has yet to make (the injected fork needs a thread that
+  // is not inside a call). The thread steps back out of the call, the copy is
+  // made set to make the call again, and the thread then makes it again
+  // itself: it ends at an identical entry stop, so the replay cannot tell.
+  // Signals are blocked for that moment, so one pending cannot slip in before
+  // the call. Returns the copy, or -1.
+  pid_t fork_at_entry(Parked& p, const user_regs_struct& again, uint64_t via) {
+    user_regs_struct r{};
+    if (!get_regs(p.pid, &r)) return -1;
+    r.orig_rax = ~0ull;  // skip the call (a PTRACE_SYSEMU entry is skipped anyway)
+    int s = 0;
+    if (!set_regs(p.pid, r) || ptrace(PTRACE_SYSCALL, p.pid, nullptr, nullptr) != 0 ||
+        waitpid(p.pid, &s, __WALL) != p.pid || !WIFSTOPPED(s) || WSTOPSIG(s) != kSyscallStopSig) {
+      return -1;
+    }
+    pid_t copy = inject_fork(p.pid, again, again, via);
+    uint64_t mask = 0, all = ~0ull;
+    if (ptrace(PTRACE_GETSIGMASK, p.pid, reinterpret_cast<void*>(sizeof mask), &mask) != 0 ||
+        ptrace(PTRACE_SETSIGMASK, p.pid, reinterpret_cast<void*>(sizeof all), &all) != 0 || !set_regs(p.pid, again) ||
+        ptrace(p.emu_entry ? PTRACE_SYSEMU : PTRACE_SYSCALL, p.pid, nullptr, nullptr) != 0 ||
+        waitpid(p.pid, &s, __WALL) != p.pid || !WIFSTOPPED(s) || WSTOPSIG(s) != kSyscallStopSig ||
+        ptrace(PTRACE_SETSIGMASK, p.pid, reinterpret_cast<void*>(sizeof mask), &mask) != 0) {
+      diverge("cannot put a thread back at its system call after a checkpoint");
+      if (copy > 0) kill_process(copy);
+      return -1;
+    }
+    get_syscall_info(p.pid, &p.info);
+    return copy;
+  }
+
+  // Signals pending for any thread of the program, other than the kernel's
+  // SIGCHLD (which the replay drops). A fork does not copy them.
+  bool signals_pending(pid_t tid) const {
+    std::ifstream f(strprintf("/proc/%d/status", tid));
+    std::string line;
+    while (std::getline(f, line)) {
+      if (line.rfind("SigPnd:", 0) == 0 || line.rfind("ShdPnd:", 0) == 0) {
+        uint64_t bits = strtoull(line.c_str() + 7, nullptr, 16);
+        bits &= ~(1ull << (SIGCHLD - 1));
+        if (bits) return true;
+      }
+    }
+    return false;
   }
 
   void take_checkpoint() {
@@ -1824,13 +2037,78 @@ struct ReplaySession::Impl {
     user_regs_struct r{};
     if (!get_regs(pid, &r)) return;
     Moment m = moment();
-    pid_t c = inject_fork(pid, r, r);
+    pid_t c = inject_fork(pid, r, r, gadget_of(cur_proc));
     if (c < 0) {
       warn("could not take a checkpoint; going backwards is off");
       reverse_ok = false;
       return;
     }
-    checkpoints.push_back({c, st, m});
+    Checkpoint cp{c, st, m, {}, {}, true, 0, {}};
+    cp.cur_is_leader = cur_proc == leader;
+    cp.cur_gadget = gadget_of(cur_proc);
+    cp.cur_ks = cur_ks;
+    std::map<pid_t, int> proc_index;  // live process -> index in cp.procs
+    bool ok = true;
+    static const bool debug = env_flag("TAPEDECK_DEBUG_CHECKPOINTS");
+    if (debug) {
+      fprintf(stderr, "checkpoint at event %zu (thread %u, process %d), %zu parked:", st.pos, cur_tid, cur_proc,
+              parked.size());
+      for (const auto& [rec, p] : parked) {
+        fprintf(stderr, " %u[proc %d stop %d handled %d]", rec, p.proc, static_cast<int>(p.stop), p.handled ? 1 : 0);
+      }
+      fprintf(stderr, "\n");
+    }
+    for (auto& [rec, p] : parked) {
+      CpThread t;
+      t.rec = rec;
+      t.ks = p.ks;
+      t.ticks = p.ticks_base + (p.counter.valid() ? p.counter.read() : 0);
+      if (p.proc != cur_proc && !proc_index.count(p.proc)) {
+        // The first thread seen of another process carries its copy.
+        CpProc q;
+        q.carrier = rec;
+        q.gadget = gadget_of(p.proc);
+        q.leader = p.proc == leader;
+        if (!get_regs(p.pid, &q.carrier_regs)) {
+          ok = false;
+          break;
+        }
+        if (!p.handled) {  // at the entry of a call it has yet to make
+          q.carrier_regs.rip -= 2;
+          q.carrier_regs.rax = q.carrier_regs.orig_rax;
+          q.carrier_regs.orig_rax = ~0ull;
+          q.frozen = fork_at_entry(p, q.carrier_regs, q.gadget);
+        } else {
+          q.frozen = inject_fork(p.pid, q.carrier_regs, q.carrier_regs, q.gadget);
+        }
+        if (q.frozen < 0) {
+          ok = false;
+          break;
+        }
+        proc_index[p.proc] = static_cast<int>(cp.procs.size());
+        cp.procs.push_back(q);
+      }
+      t.proc = p.proc == cur_proc ? -1 : proc_index[p.proc];
+      if (!get_regs(p.pid, &t.regs)) {
+        ok = false;
+        break;
+      }
+      if (!p.handled && p.stop == StopKind::kSyscallEntry) {
+        t.regs.rip -= 2;  // recreated to make the call again
+        t.regs.rax = t.regs.orig_rax;
+      }
+      t.regs.orig_rax = ~0ull;
+      if (ptrace(PTRACE_GETSIGMASK, p.pid, reinterpret_cast<void*>(sizeof t.sigmask), &t.sigmask) != 0) {
+        ok = false;
+        break;
+      }
+      cp.threads.push_back(t);
+    }
+    if (!ok) {
+      kill_checkpoint(cp);  // try again at a later event
+      return;
+    }
+    checkpoints.push_back(cp);
     last_cp_event = st.pos;
     if (checkpoints.size() > kMaxCheckpoints) {
       // Keep the first and the newest, drop every second one in between.
@@ -1839,28 +2117,57 @@ struct ReplaySession::Impl {
         if (i == 0 || i + 1 == checkpoints.size() || i % 2 == 0) {
           kept.push_back(checkpoints[i]);
         } else {
-          kill_process(checkpoints[i].pid);
+          kill_checkpoint(checkpoints[i]);
         }
       }
       checkpoints.swap(kept);
     }
   }
 
-  // Makes a fresh copy of checkpoint `ci` the current process.
+  // Puts a thread's kernel state back (fork and the injected clone do not
+  // carry it): its robust futex list and the address cleared when it ends.
+  bool restore_kernel_state(pid_t t, const user_regs_struct& regs, uint64_t via, const ThreadKernelState& ks,
+                            bool clear_tid_too) {
+    if (ks.robust_head && !inject_syscall(t, regs, via, SYS_set_robust_list, ks.robust_head, ks.robust_len)) {
+      return false;
+    }
+    if (clear_tid_too && ks.clear_tid && !inject_syscall(t, regs, via, SYS_set_tid_address, ks.clear_tid, 0)) {
+      return false;
+    }
+    return true;
+  }
+
+  // Makes fresh copies of checkpoint `ci` the program: a copy of each frozen
+  // process, every other thread recreated inside its process's copy.
   bool restore(size_t ci) {
     const Checkpoint cp = checkpoints[ci];
-    pid_t c = inject_fork(cp.pid, cp.moment.regs, cp.moment.regs);
+    pid_t c = inject_fork(cp.pid, cp.moment.regs, cp.moment.regs, cp.cur_gadget);
     if (c < 0) {
       diverge("cannot restore a checkpoint: " + inject_error);
       return false;
     }
     kill_active();
+    std::vector<pid_t> copies;
+    for (const CpProc& q : cp.procs) {
+      pid_t n = inject_fork(q.frozen, q.carrier_regs, q.carrier_regs, q.gadget);
+      if (n < 0) {
+        diverge("cannot restore a checkpoint: " + inject_error);
+        return false;
+      }
+      copies.push_back(n);
+    }
     counter = TicksCounter();
     pid = c;
-    leader = c;
     cur_proc = c;
     mem_proc = c;
     cur_tid = cp.moment.tid;
+    cur_ks = cp.cur_ks;
+    leader = c;
+    proc_gadget[c] = cp.cur_gadget;
+    for (size_t i = 0; i < cp.procs.size(); ++i) {
+      if (cp.procs[i].leader) leader = copies[i];
+      proc_gadget[copies[i]] = cp.procs[i].gadget;
+    }
     group_exiting = false;
     exited = false;
     diverged = false;
@@ -1868,6 +2175,37 @@ struct ReplaySession::Impl {
     if (!mem.open(pid)) {
       diverge("cannot open the program's memory");
       return false;
+    }
+    if (!restore_kernel_state(c, cp.moment.regs, cp.cur_gadget, cp.cur_ks, true)) {
+      diverge("cannot restore a thread's kernel state");
+      return false;
+    }
+    for (const CpThread& t : cp.threads) {
+      bool in_cur = t.proc < 0;
+      pid_t host = in_cur ? c : copies[static_cast<size_t>(t.proc)];
+      const user_regs_struct& host_regs = in_cur ? cp.moment.regs : cp.procs[static_cast<size_t>(t.proc)].carrier_regs;
+      uint64_t via = in_cur ? cp.cur_gadget : cp.procs[static_cast<size_t>(t.proc)].gadget;
+      bool carrier = !in_cur && cp.procs[static_cast<size_t>(t.proc)].carrier == t.rec;
+      pid_t tid = carrier ? host : inject_thread(host, host_regs, t.regs, t.ks.clear_tid, via);
+      if (tid < 0) {
+        diverge("cannot recreate a thread: " + inject_error);
+        return false;
+      }
+      uint64_t mask = t.sigmask;
+      if (ptrace(PTRACE_SETSIGMASK, tid, reinterpret_cast<void*>(sizeof mask), &mask) != 0 ||
+          !restore_kernel_state(tid, t.regs, via, t.ks, carrier)) {
+        diverge("cannot restore a thread's kernel state");
+        return false;
+      }
+      Parked p;
+      p.pid = tid;
+      p.proc = host;
+      p.stop = StopKind::kSignal;
+      p.handled = true;
+      p.ks = t.ks;
+      p.ticks_base = t.ticks;
+      if (ticks_checked) p.counter.open(tid, ticks_config, /*enable_on_exec=*/false);
+      parked[t.rec] = std::move(p);
     }
     ticks_base = cp.moment.ticks;
     if (ticks_checked) counter.open(pid, ticks_config, /*enable_on_exec=*/false);
@@ -1977,6 +2315,21 @@ struct ReplaySession::Impl {
   // One step forward: an instruction, or the system call or event the
   // program is at. A `syscall` instruction first stops at its entry (the
   // event), and the next step completes it.
+  // Runs the current thread through the rest of a system call it is in, past
+  // any fork, clone or exec event stops, to the call's exit stop.
+  bool complete_call() {
+    for (int i = 0; i < 8; ++i) {
+      if (!resume_raw(PTRACE_SYSCALL, 0)) return false;
+      int s = 0;
+      if (!wait_stop(&s)) return false;
+      note_stop(s);
+      handle();
+      if (diverged || exited) return false;
+      if (stop != StopKind::kEvent || st.pending == kNoEvent) return true;
+    }
+    return true;
+  }
+
   Stop step_unit() {
     if (exited || diverged) return finish();
     Stop done;
@@ -1984,6 +2337,7 @@ struct ReplaySession::Impl {
     if (!handled) {
       StopKind k = stop;
       uint32_t was = cur_tid;
+      size_t pos0 = st.pos;
       handle();
       if (diverged || exited) return finish();
       if (cur_tid != was) {  // the recording switched threads here: that is the step
@@ -1993,14 +2347,33 @@ struct ReplaySession::Impl {
       if ((k == StopKind::kSyscallEntry || k == StopKind::kEvent) && stop != StopKind::kSyscallExit) {
         // Complete the system call (or exec): run to its exit stop. (An
         // emulated call under PTRACE_SYSEMU is complete already.)
-        if (!resume_raw(PTRACE_SYSCALL, 0)) return finish();
-        int s = 0;
-        if (!wait_stop(&s)) return finish();
-        note_stop(s);
-        handle();
-        return diverged ? finish() : done;
+        return complete_call() ? done : finish();
       }
-      if (k == StopKind::kSignal && deliver == 0) return done;  // a clock read, emulated
+      // A clock read, emulated, is a step. A signal the replay drops (the
+      // kernel's SIGCHLD) is not: it shows up on some paths and not others.
+      if (k == StopKind::kSignal && deliver == 0 && st.pos != pos0) return done;
+    }
+    // Inside a call made for real (stopped at its fork or exec event): the step
+    // completes it.
+    if (handled && st.pending != kNoEvent && !st.pending_emulated) return complete_call() ? done : finish();
+    // The recording hands the CPU to another thread right here: that is the
+    // step (as when running, see prepare()).
+    if (const Event* e = peek(); e && handled && deliver == 0 && e->kind == EventKind::kSwitch && e->tid == cur_tid) {
+      bool due = false;
+      if (e->switch_reason == kSwitchVfork) {
+        due = stop == StopKind::kSyscallExit && st.pending == kNoEvent;
+      } else if (e->switch_reason == kSwitchPreempted) {
+        user_regs_struct want{};
+        Moment m = moment();
+        due = signal_regs(*e, &want) && m.ticks == e->ticks && regs_match(m.regs, want);
+      }
+      if (due) {
+        if (e->switch_reason == kSwitchPreempted) preload_flush(st.pos);
+        st.pos++;
+        if (!switch_to_next()) return finish();
+        handle_all();
+        return diverged || exited ? finish() : done;
+      }
     }
     // An asynchronous signal due right here goes in with this step.
     if (deliver == 0 && st.inject_pending == 0) {
@@ -2193,9 +2566,21 @@ struct ReplaySession::Impl {
       const Event& ek = ev[k];
       bool async_k = ek.kind == EventKind::kSignal && !natural[k];
       if (!async_k && ek.kind != EventKind::kExec && st.pos <= k) {
-        while (!(st.pos == k && !handled && consumes_event())) {
+        struct Target {
+          size_t& at;
+          Target(size_t& a, size_t i) : at(a) { at = i; }
+          ~Target() { at = kNoEvent; }
+        } stop_at(stop_at_event, k);
+        reached_stop_event = false;
+        while (!(st.pos == k && at_next_event_stop())) {
           if (diverged || exited || st.pos > k) return finish();
-          if (!step_stop(BpMode::kIgnore, nullptr)) return finish();
+          if (!step_stop(BpMode::kIgnore, nullptr)) {
+            if (reached_stop_event && !diverged && !exited) {
+              reached_stop_event = false;  // at the event's stop now
+              continue;
+            }
+            return finish();
+          }
         }
       }
     }
@@ -2307,14 +2692,26 @@ struct ReplaySession::Impl {
       if (ci < 0) ci = 0;
       if (!restore(static_cast<size_t>(ci))) return finish();
     }
+    struct Target {
+      size_t& at;
+      Target(size_t& a, size_t i) : at(a) { at = i; }
+      ~Target() { at = kNoEvent; }
+    } target(stop_at_event, index);
+    reached_stop_event = false;
     for (int guard = 0; guard < 100000000; ++guard) {
       if (diverged || exited) return finish();
-      if (st.pos == index && !handled && consumes_event()) return {Stop::kEvent, 0, 0, ""};
+      if (st.pos == index && at_next_event_stop()) return {Stop::kEvent, 0, 0, ""};
       if (st.pos > index) {
         diverge("passed the requested event");
         return finish();
       }
-      if (!step_stop(BpMode::kIgnore, nullptr)) return finish();
+      if (!step_stop(BpMode::kIgnore, nullptr)) {
+        if (reached_stop_event && !diverged && !exited) {
+          reached_stop_event = false;
+          continue;  // at the event's stop now (see the check above)
+        }
+        return finish();
+      }
     }
     return finish();
   }

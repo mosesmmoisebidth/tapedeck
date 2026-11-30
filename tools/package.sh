@@ -26,7 +26,7 @@ strip "$out/$name/bin/"*
 cp "$build/libtapedeck_preload.so" "$out/$name/lib/tapedeck/"
 strip --strip-unneeded "$out/$name/lib/tapedeck/libtapedeck_preload.so"
 cp "$src/README.md" "$src/LICENSE" "$out/$name/"
-cp "$src/docs/PLAN.md" "$out/$name/docs/"
+cp "$src/docs/PLAN.md" "$src/docs/DESIGN.md" "$out/$name/docs/"
 cp "$src/examples/strategy/"{market_maker.c,tape.csv,README.md} "$out/$name/examples/strategy/"
 cp "$src/studio/fonts/"*-OFL.txt "$out/$name/licenses/"
 tar -C "$out" -czf "$out/$name.tar.gz" "$name"

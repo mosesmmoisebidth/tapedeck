@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(tapedeck
-  VERSION 0.2.0
+  VERSION 0.3.0
   DESCRIPTION "Time-travel debugger for x86-64 Linux"
   LANGUAGES C CXX ASM)
 
@@ -100,7 +100,7 @@ add_test(NAME smoke COMMAND bash ${CMAKE_SOURCE_DIR}/tests/smoke.sh ${CMAKE_BINA
 # `cpack -G DEB` packages the same files for Debian and Ubuntu.
 install(TARGETS tapedeck RUNTIME DESTINATION bin COMPONENT tapedeck)
 install(TARGETS tapedeck_preload LIBRARY DESTINATION lib/tapedeck COMPONENT tapedeck)
-install(FILES README.md LICENSE docs/PLAN.md DESTINATION share/doc/tapedeck COMPONENT tapedeck)
+install(FILES README.md LICENSE docs/PLAN.md docs/DESIGN.md DESTINATION share/doc/tapedeck COMPONENT tapedeck)
 install(FILES examples/strategy/market_maker.c examples/strategy/tape.csv examples/strategy/README.md
         DESTINATION share/doc/tapedeck/examples/strategy COMPONENT tapedeck)
 install(FILES studio/fonts/Inter-OFL.txt studio/fonts/JetBrainsMono-OFL.txt

@@ -2,8 +2,10 @@
 //
 // A trace is a directory:
 //   meta     key=value lines: program, arguments, counter, machine, results
+//   env      the environment the program started with, NUL separated
 //   events   "TAPEDECK" + u32 version + u32 reserved, then length-prefixed
 //            little-endian frames, one per event, in the order they happened
+//   files/   copies of every file the program mapped into memory
 #pragma once
 
 #include <cstdint>
@@ -18,7 +20,7 @@
 namespace td {
 
 inline constexpr char kTraceMagic[8] = {'T', 'A', 'P', 'E', 'D', 'E', 'C', 'K'};
-inline constexpr uint32_t kTraceVersion = 1;
+inline constexpr uint32_t kTraceVersion = 2;
 
 enum class EventKind : uint8_t {
   kExec = 1,         // the program image was replaced (execve succeeded)
@@ -33,7 +35,9 @@ enum class BlobTag : uint8_t {
   kStringArg = 1,    // key = argument index, data = the C string it pointed to
   kDataPreview = 2,  // key = argument index, data = first bytes of a buffer passed in
   kStringList = 3,   // key = argument index, data = strings of an argv-style array, NUL separated
-  kMemWrite = 4,     // key = address, data = bytes the kernel wrote there (from Phase 2)
+  kMemWrite = 4,     // key = address, data = bytes the kernel wrote there
+  kAtRandom = 5,     // key = address, data = the 16 AT_RANDOM bytes the kernel gave the program
+  kMappedFile = 6,   // key = file offset, data = name of the saved copy under files/
 };
 
 struct Blob {
@@ -76,6 +80,7 @@ struct Event {
   std::vector<Blob> blobs;
 
   const Blob* find_blob(BlobTag tag, uint64_t key) const;
+  const Blob* find_blob(BlobTag tag) const;  // first blob with this tag, any key
 };
 
 class TraceWriter {

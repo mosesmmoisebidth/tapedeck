@@ -20,19 +20,25 @@ add_executable(tapedeck
   src/bench.cpp
   src/dump.cpp
   src/envcheck.cpp
+  src/format.cpp
+  src/launch.cpp
   src/perf_ticks.cpp
   src/recorder.cpp
+  src/replayer.cpp
+  src/syscall_model.cpp
   src/syscalls.cpp
   src/trace.cpp
+  src/tracee.cpp
   src/util.cpp
-  asm/calibrate.S)
+  asm/calibrate.S
+  asm/vdso_stubs.S)
 target_include_directories(tapedeck PRIVATE src)
 target_compile_definitions(tapedeck PRIVATE TAPEDECK_VERSION="${PROJECT_VERSION}")
 target_compile_options(tapedeck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wshadow>)
 
 # Small programs the tests record.
 enable_testing()
-foreach(prog hello rdtsc files loop)
+foreach(prog hello rdtsc files loop random clock pid crash)
   add_executable(td_test_${prog} tests/programs/${prog}.c)
   set_target_properties(td_test_${prog} PROPERTIES
     OUTPUT_NAME ${prog}

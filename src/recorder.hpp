@@ -24,8 +24,9 @@ struct RecordResult {
   uint64_t clock_reads = 0;
   uint64_t signals = 0;
   uint64_t threads = 1;
-  uint64_t trace_bytes = 0;
-  double seconds = 0;  // from spawn until the last tracee exited
+  uint64_t trace_bytes = 0;  // the events file
+  uint64_t file_bytes = 0;   // copies of mapped files
+  double seconds = 0;        // from spawn until the last tracee exited
   bool ticks = false;
   uint64_t ticks_event = 0;
 };

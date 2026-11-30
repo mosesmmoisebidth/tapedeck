@@ -91,6 +91,61 @@ fi
 "$TD" record -- /nonexistent/program > /dev/null 2>&1; rc=$?
 [ "$rc" -eq 127 ] && ok "missing program exits with 127" || bad "missing program exited with $rc"
 
+# 8. Replay: same output and exit code as the recording, with every event matched.
+# replay_same NAME PROGRAM [ARGS...]
+replay_same() {
+  local name=$1; shift
+  local rec rep rrc prc
+  rec=$("$TD" record -q -o "$T/r-$name" -- "$@" 2> /dev/null); rrc=$?
+  rep=$("$TD" replay "$T/r-$name" 2> "$T/r-$name.err"); prc=$?
+  if [ "$rec" = "$rep" ] && [ "$rrc" -eq "$prc" ] && grep -q "replay matched the recording" "$T/r-$name.err"; then
+    ok "replay of $name matches (exit code $rrc)"
+  else
+    bad "replay of $name: recorded '$rec' ($rrc), replayed '$rep' ($prc)"; cat "$T/r-$name.err"
+  fi
+}
+replay_same hello "$P/hello"
+replay_same date date
+replay_same random "$P/random"
+replay_same clock "$P/clock"
+replay_same pid "$P/pid"
+replay_same crash "$P/crash"
+replay_same loop "$P/loop"
+mkdir "$T/dir" && touch "$T/dir/a" "$T/dir/b" && echo hi > "$T/dir/c"
+replay_same ls ls -la --time-style=+%s "$T/dir"
+if command -v python3 > /dev/null; then
+  replay_same python3 python3 -c 'import random, time, os; print(random.random(), time.time(), os.getpid())'
+fi
+
+# 9. Replay needs nothing but the trace: delete the input file first.
+printf 'banana\napple\ncherry\n' > "$T/fruit.txt"
+"$TD" record -q -o "$T/r-sort" -- sort "$T/fruit.txt" > "$T/sort.rec" 2> /dev/null
+rm "$T/fruit.txt"
+if "$TD" replay "$T/r-sort" 2> /dev/null | cmp -s - "$T/sort.rec"; then
+  ok "replay works after the input file is deleted"
+else
+  bad "replay after deleting the input differs"
+fi
+
+# 10. The same recording replays the same way every time.
+"$TD" record -q -o "$T/r-many" -- date > "$T/many.rec" 2> /dev/null
+same=0
+for i in $(seq 1 20); do
+  "$TD" replay "$T/r-many" 2> /dev/null | cmp -s - "$T/many.rec" && same=$((same + 1))
+done
+[ "$same" -eq 20 ] && ok "20 replays in a row are identical" || bad "only $same of 20 replays were identical"
+
+# 11. A changed program is caught: replace the binary after recording it.
+cp "$P/loop" "$T/prog"
+"$TD" record -q -o "$T/r-changed" -- "$T/prog" > /dev/null 2>&1
+cp "$P/hello" "$T/prog"
+"$TD" replay "$T/r-changed" > /dev/null 2> "$T/changed.err"; rc=$?
+if [ "$rc" -eq 125 ] && grep -q "replay DIVERGED" "$T/changed.err"; then
+  ok "divergence detected when the program changes"
+else
+  bad "a changed program was not detected (exit code $rc)"; cat "$T/changed.err"
+fi
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

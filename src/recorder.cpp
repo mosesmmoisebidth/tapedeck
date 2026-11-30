@@ -3,14 +3,18 @@
 // The program runs as a ptrace child with address randomisation off and
 // rdtsc set to fault. We stop it at every system call entry and exit, and at
 // every signal. Each stop becomes one event in the trace, stamped with the
-// thread's tick count (retired conditional branches in user space).
+// thread's tick count (retired conditional branches in user space). For every
+// call that replay will emulate, we also save each byte the kernel wrote into
+// the program's memory, so replay can write the same bytes back.
 #include "recorder.hpp"
 
+#include <elf.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/personality.h>
-#include <sys/prctl.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/user.h>
 #include <sys/utsname.h>
@@ -22,52 +26,26 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <set>
 
+#include "launch.hpp"
 #include "perf_ticks.hpp"
+#include "ptrace_abi.hpp"
+#include "syscall_model.hpp"
 #include "syscalls.hpp"
 #include "trace.hpp"
+#include "tracee.hpp"
 #include "util.hpp"
+
+extern char** environ;
 
 namespace fs = std::filesystem;
 
 namespace td {
 namespace {
-
-// Kernel ABI of PTRACE_GET_SYSCALL_INFO (Linux 5.3+). Declared here so the
-// build does not depend on which libc headers happen to define it.
-constexpr int kPtraceGetSyscallInfo = 0x420e;
-constexpr uint8_t kSyscallInfoEntry = 1;
-constexpr uint8_t kSyscallInfoExit = 2;
-struct SyscallInfo {
-  uint8_t op;
-  uint8_t pad[3];
-  uint32_t arch;
-  uint64_t instruction_pointer;
-  uint64_t stack_pointer;
-  union {
-    struct {
-      uint64_t nr;
-      uint64_t args[6];
-    } entry;
-    struct {
-      int64_t rval;
-      uint8_t is_error;
-    } exit;
-    struct {
-      uint64_t nr;
-      uint64_t args[6];
-      uint32_t ret_data;
-    } seccomp;
-  };
-};
-
-constexpr int kSyscallStopSig = SIGTRAP | 0x80;
-
-long pt(int request, pid_t pid, void* addr, void* data) {
-  return ptrace(static_cast<__ptrace_request>(request), pid, addr, data);
-}
 
 struct Thread {
   pid_t tid = 0;
@@ -76,36 +54,9 @@ struct Thread {
   bool in_syscall = false;
   bool record_pending = false;  // false for the launcher's own calls before exec
   Event pending;                // the system call waiting for its exit stop
+  bool exec_stashed = false;    // an exec event to write right after the execve call
+  Event exec_event;
 };
-
-// Forks the program. The child sets itself up for recording, stops, and
-// waits for us before exec'ing the real program.
-pid_t spawn(const std::vector<std::string>& argv, bool output_to_null) {
-  std::vector<char*> cargv;
-  for (const std::string& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
-  cargv.push_back(nullptr);
-
-  fflush(stdout);
-  fflush(stderr);
-  pid_t pid = fork();
-  if (pid != 0) return pid;
-
-  if (output_to_null) {
-    int fd = ::open("/dev/null", O_WRONLY);
-    if (fd >= 0) {
-      dup2(fd, 1);
-      dup2(fd, 2);
-      close(fd);
-    }
-  }
-  personality(personality(0xffffffff) | ADDR_NO_RANDOMIZE);  // same addresses every run
-  prctl(PR_SET_TSC, PR_TSC_SIGSEGV, 0, 0, 0);               // rdtsc faults, so we see it
-  if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0) _exit(126);
-  raise(SIGSTOP);
-  execvp(cargv[0], cargv.data());
-  fprintf(stderr, "tapedeck: cannot run %s: %s\n", cargv[0], strerror(errno));
-  _exit(127);
-}
 
 std::string utc_now() {
   char buf[32];
@@ -114,6 +65,30 @@ std::string utc_now() {
   gmtime_r(&t, &tmv);
   strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tmv);
   return buf;
+}
+
+bool copy_file(const std::string& from, const std::string& to, uint64_t* bytes) {
+  int in = ::open(from.c_str(), O_RDONLY | O_CLOEXEC);
+  if (in < 0) return false;
+  int out = ::open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (out < 0) {
+    ::close(in);
+    return false;
+  }
+  std::vector<char> buf(1 << 20);
+  bool ok = true;
+  for (;;) {
+    ssize_t n = ::read(in, buf.data(), buf.size());
+    if (n == 0) break;
+    if (n < 0 || ::write(out, buf.data(), static_cast<size_t>(n)) != n) {
+      ok = false;
+      break;
+    }
+    *bytes += static_cast<uint64_t>(n);
+  }
+  ::close(in);
+  ::close(out);
+  return ok;
 }
 
 class Recorder {
@@ -130,17 +105,22 @@ class Recorder {
   void on_exit(pid_t tid, int status);
   bool try_emulate_rdtsc(Thread& t);
   void capture_inputs(pid_t tid, Event& e);
+  void capture_mapping(pid_t tid, Event& e);
   void make_trace_dir();
   void save_meta(bool finished);
+  void save_env();
 
   const RecordOptions& opt_;
   RecordResult res_;
   TraceWriter out_;
   std::map<pid_t, std::unique_ptr<Thread>> threads_;
+  std::set<uint64_t> warned_;
+  std::set<std::string> copied_files_;
   pid_t main_pid_ = -1;
   bool launched_ = false;  // the main program has been exec'd
   bool default_dir_ = false;
   std::string cpu_name_;
+  std::string exe_path_;
 };
 
 Thread& Recorder::thread(pid_t tid, bool enable_on_exec) {
@@ -192,7 +172,7 @@ void Recorder::capture_inputs(pid_t tid, Event& e) {
     std::string list;
     for (int i = 0; i < 64; ++i) {
       uint64_t ptr = 0;
-      if (!read_tracee(tid, e.args[1] + 8 * i, &ptr, sizeof ptr) || ptr == 0) break;
+      if (!read_tracee(tid, e.args[1] + 8 * static_cast<uint64_t>(i), &ptr, sizeof ptr) || ptr == 0) break;
       std::string s;
       read_tracee_string(tid, ptr, &s, 256);
       if (i) list += '\0';
@@ -202,9 +182,33 @@ void Recorder::capture_inputs(pid_t tid, Event& e) {
   }
 }
 
+// A file mapped into memory: keep a copy of the file in the trace, so replay
+// can fill the same bytes in even if the file changes or disappears.
+void Recorder::capture_mapping(pid_t tid, Event& e) {
+  if (e.args[3] & MAP_ANONYMOUS) return;
+  std::string link = strprintf("/proc/%d/fd/%d", tid, static_cast<int>(e.args[4]));
+  struct stat st {};
+  if (stat(link.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+  std::string name = strprintf(
+      "%llx-%llx-%llx-%llx", static_cast<unsigned long long>(st.st_dev),
+      static_cast<unsigned long long>(st.st_ino), static_cast<unsigned long long>(st.st_size),
+      static_cast<unsigned long long>(st.st_mtim.tv_sec) * 1000000000ull +
+          static_cast<unsigned long long>(st.st_mtim.tv_nsec));
+  if (!copied_files_.count(name)) {
+    std::error_code ec;
+    fs::create_directories(res_.trace_dir + "/files", ec);
+    if (!copy_file(link, res_.trace_dir + "/files/" + name, &res_.file_bytes)) {
+      if (!opt_.quiet) warn("cannot save a copy of mapped file %s", link.c_str());
+      return;
+    }
+    copied_files_.insert(name);
+  }
+  e.blobs.push_back({BlobTag::kMappedFile, e.args[5], name});
+}
+
 void Recorder::on_syscall_stop(Thread& t) {
   SyscallInfo info{};
-  if (pt(kPtraceGetSyscallInfo, t.tid, reinterpret_cast<void*>(sizeof info), &info) <= 0) {
+  if (!get_syscall_info(t.tid, &info)) {
     if (!opt_.quiet) warn("PTRACE_GET_SYSCALL_INFO failed for thread %d", t.tid);
     return;
   }
@@ -220,10 +224,22 @@ void Recorder::on_syscall_stop(Thread& t) {
     // Before the first exec, the child is still running tapedeck's own
     // launcher code. Only its final execve belongs in the trace.
     t.record_pending = launched_ || t.tid != main_pid_ || e.nr == SYS_execve;
-    if (t.record_pending) capture_inputs(t.tid, e);
+    if (!t.record_pending) {
+      t.in_syscall = true;
+      return;
+    }
+    capture_inputs(t.tid, e);
+    if (record_blocks(e.nr)) {
+      // Make the kernel skip it: the program sees ENOSYS and falls back.
+      user_regs_struct r{};
+      if (get_regs(t.tid, &r)) {
+        r.orig_rax = ~0ull;
+        set_regs(t.tid, r);
+      }
+    }
     if (syscall_never_returns(e.nr)) {
       e.returned = false;
-      if (t.record_pending) write(e);
+      write(e);
       t.in_syscall = false;
       return;
     }
@@ -231,11 +247,28 @@ void Recorder::on_syscall_stop(Thread& t) {
   } else if (info.op == kSyscallInfoExit) {
     if (!t.in_syscall) return;
     t.in_syscall = false;
-    t.pending.ret = info.exit.rval;
-    t.pending.returned = true;
+    if (!t.record_pending) return;
+    Event& e = t.pending;
+    e.ret = info.exit.rval;
+    e.returned = true;
     // A failed execve from the launcher (execvp searching PATH) is noise.
-    bool launcher_noise = t.tid == main_pid_ && t.pending.nr == SYS_execve && !launched_;
-    if (t.record_pending && !launcher_noise) write(t.pending);
+    bool launcher_noise = t.tid == main_pid_ && e.nr == SYS_execve && !launched_;
+    if (!launcher_noise) {
+      ReplayMode mode = replay_mode(e.nr);
+      if (mode == ReplayMode::kEmulate) {
+        if (!capture_outputs(t.tid, e) && warned_.insert(e.nr).second && !opt_.quiet) {
+          warn("%s() is not modeled yet, so replaying this recording may diverge",
+               syscall_name(e.nr).c_str());
+        }
+      } else if (mode == ReplayMode::kMmap && e.ret >= 0) {
+        capture_mapping(t.tid, e);
+      }
+      write(e);
+    }
+    if (t.exec_stashed) {
+      write(t.exec_event);
+      t.exec_stashed = false;
+    }
   }
 }
 
@@ -249,7 +282,27 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       e.ticks = t.ticks.read();
       std::error_code ec;
       e.path = fs::read_symlink(strprintf("/proc/%d/exe", t.tid), ec).string();
-      write(e);
+      if (t.tid == main_pid_ && exe_path_.empty()) exe_path_ = e.path;
+      TraceeMem mem;
+      if (mem.open(t.tid)) {
+        std::string err;
+        if (patch_vdso(t.tid, mem, &err) < 0 && !opt_.quiet) warn("cannot patch the vDSO: %s", err.c_str());
+        auto auxv = read_auxv(t.tid);
+        auto it = auxv.find(AT_RANDOM);
+        if (it != auxv.end()) {
+          std::string bytes(16, '\0');
+          if (mem.read(it->second, bytes.data(), bytes.size())) {
+            e.blobs.push_back({BlobTag::kAtRandom, it->second, bytes});
+          }
+        }
+      }
+      // The execve call itself is written at its exit stop; the exec event goes right after it.
+      if (t.in_syscall) {
+        t.exec_event = e;
+        t.exec_stashed = true;
+      } else {
+        write(e);
+      }
       break;
     }
     case PTRACE_EVENT_CLONE:
@@ -274,7 +327,7 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
 
 bool Recorder::try_emulate_rdtsc(Thread& t) {
   user_regs_struct r{};
-  if (ptrace(PTRACE_GETREGS, t.tid, nullptr, &r) != 0) return false;
+  if (!get_regs(t.tid, &r)) return false;
   unsigned char insn[3] = {};
   if (!read_tracee(t.tid, r.rip, insn, 2)) return false;
   bool is_rdtsc = insn[0] == 0x0f && insn[1] == 0x31;
@@ -300,7 +353,7 @@ bool Recorder::try_emulate_rdtsc(Thread& t) {
   r.rdx = tsc >> 32;
   if (is_rdtscp) r.rcx = aux;
   r.rip += is_rdtscp ? 3 : 2;
-  if (ptrace(PTRACE_SETREGS, t.tid, nullptr, &r) != 0) return false;
+  if (!set_regs(t.tid, r)) return false;
   write(e);
   return true;
 }
@@ -316,7 +369,7 @@ int Recorder::on_signal_stop(Thread& t, int sig) {
   e.signo = sig;
   e.si_code = si.si_code;
   user_regs_struct r{};
-  if (ptrace(PTRACE_GETREGS, t.tid, nullptr, &r) == 0) e.rip = r.rip;
+  if (get_regs(t.tid, &r)) e.rip = r.rip;
   write(e);
   return sig;
 }
@@ -344,6 +397,7 @@ void Recorder::make_trace_dir() {
   if (!opt_.trace_dir.empty()) {
     fs::create_directories(opt_.trace_dir, ec);
     if (ec) die("cannot create %s: %s", opt_.trace_dir.c_str(), ec.message().c_str());
+    fs::remove_all(fs::path(opt_.trace_dir) / "files", ec);  // from an older recording
     res_.trace_dir = opt_.trace_dir;
     return;
   }
@@ -366,9 +420,19 @@ void Recorder::make_trace_dir() {
   }
 }
 
+void Recorder::save_env() {
+  std::ofstream f(res_.trace_dir + "/env", std::ios::binary | std::ios::trunc);
+  for (char** p = environ; p && *p; ++p) {
+    f << *p;
+    f.put('\0');
+  }
+}
+
 void Recorder::save_meta(bool finished) {
   utsname u{};
   uname(&u);
+  rlimit stack{};
+  getrlimit(RLIMIT_STACK, &stack);
   std::error_code ec;
   Meta m = {
       {"tapedeck_trace_version", std::to_string(kTraceVersion)},
@@ -377,13 +441,16 @@ void Recorder::save_meta(bool finished) {
   };
   for (size_t i = 0; i < opt_.argv.size(); ++i) m.push_back({"arg" + std::to_string(i), opt_.argv[i]});
   m.push_back({"cwd", fs::current_path(ec).string()});
-  m.push_back({"ticks_event", res_.ticks ? strprintf("0x%llx", static_cast<unsigned long long>(
-                                                                   res_.ticks_event))
-                                         : "none"});
+  m.push_back({"stack_limit_cur", std::to_string(static_cast<unsigned long long>(stack.rlim_cur))});
+  m.push_back({"stack_limit_max", std::to_string(static_cast<unsigned long long>(stack.rlim_max))});
+  m.push_back({"ticks_event",
+               res_.ticks ? strprintf("0x%llx", static_cast<unsigned long long>(res_.ticks_event))
+                          : "none"});
   m.push_back({"cpu", cpu_name_});
   m.push_back({"kernel", u.release});
   m.push_back({"recorded_utc", utc_now()});
   if (finished) {
+    m.push_back({"exe", exe_path_});
     m.push_back({"exit_code", std::to_string(res_.exit_code)});
     m.push_back({"events", std::to_string(res_.events)});
     m.push_back({"syscalls", std::to_string(res_.syscalls)});
@@ -411,15 +478,19 @@ RecordResult Recorder::run() {
   if (!out_.open(res_.trace_dir + "/events")) {
     die("cannot write %s/events: %s", res_.trace_dir.c_str(), strerror(errno));
   }
+  save_env();
   save_meta(false);
 
+  LaunchSpec spec;
+  spec.argv = opt_.argv;
+  spec.output_to_null = opt_.child_output_to_null;
   double t0 = now_seconds();
-  main_pid_ = spawn(opt_.argv, opt_.child_output_to_null);
+  main_pid_ = launch_traced(spec);
   if (main_pid_ < 0) die("fork failed: %s", strerror(errno));
 
   // Ctrl-C reaches the program through the terminal. We ignore it ourselves
   // so the trace still gets written when the program dies from it.
-  struct sigaction ignore{}, old_int{}, old_quit{};
+  struct sigaction ignore {}, old_int{}, old_quit{};
   ignore.sa_handler = SIG_IGN;
   sigaction(SIGINT, &ignore, &old_int);
   sigaction(SIGQUIT, &ignore, &old_quit);
@@ -464,8 +535,7 @@ RecordResult Recorder::run() {
     } else {
       deliver = on_signal_stop(t, sig);
     }
-    if (ptrace(PTRACE_SYSCALL, tid, nullptr, reinterpret_cast<void*>(static_cast<long>(deliver))) !=
-            0 &&
+    if (ptrace(PTRACE_SYSCALL, tid, nullptr, reinterpret_cast<void*>(static_cast<long>(deliver))) != 0 &&
         errno != ESRCH && !opt_.quiet) {
       warn("cannot resume thread %d: %s", tid, strerror(errno));
     }

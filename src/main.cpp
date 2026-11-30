@@ -4,6 +4,7 @@
 
 #include "commands.hpp"
 #include "recorder.hpp"
+#include "replayer.hpp"
 
 namespace {
 
@@ -14,6 +15,8 @@ void usage(FILE* f) {
           "commands:\n"
           "  record [-o DIR] [--no-ticks] [--] PROGRAM [ARGS...]\n"
           "             run PROGRAM and record everything it receives\n"
+          "  replay [-q] [TRACE_DIR]\n"
+          "             run the recording again, exactly (default: the latest recording)\n"
           "  dump [--summary] [TRACE_DIR]\n"
           "             print a trace (default: the latest recording)\n"
           "  bench [-n RUNS] [--] PROGRAM [ARGS...]\n"
@@ -75,6 +78,48 @@ int cmd_record(int argc, char** argv) {
   return r.exit_code;
 }
 
+// Exit code: the program's own exit code if the replay matched, 125 if it
+// diverged, 2 if it could not start.
+int cmd_replay(int argc, char** argv) {
+  ReplayOptions o;
+  for (int i = 0; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "-q" || a == "--no-output") {
+      o.echo_output = false;
+    } else if (a == "-h" || a == "--help") {
+      printf("usage: tapedeck replay [-q] [TRACE_DIR]\n"
+             "  -q   do not print the program's recorded output\n");
+      return 0;
+    } else if (!a.empty() && a[0] == '-') {
+      fprintf(stderr, "tapedeck replay: unknown option %s\n", a.c_str());
+      return 2;
+    } else {
+      o.trace_dir = a;
+    }
+  }
+  if (o.trace_dir.empty()) o.trace_dir = default_trace_root() + "/latest";
+
+  ReplayResult r = replay(o);
+  if (!r.error.empty()) {
+    fprintf(stderr, "tapedeck replay: %s\n", r.error.c_str());
+    return 2;
+  }
+  if (!r.ok) {
+    fprintf(stderr, "\ntapedeck: replay DIVERGED %s\n", r.divergence.c_str());
+    fprintf(stderr, "tapedeck: %zu of %zu events matched before that\n", r.matched, r.total_events);
+    return 125;
+  }
+  fprintf(stderr,
+          "\ntapedeck: replay matched the recording: %zu of %zu events (%llu calls answered from "
+          "the trace, %llu performed, %llu clock reads), %s, %.3f s\n",
+          r.matched, r.total_events, static_cast<unsigned long long>(r.emulated),
+          static_cast<unsigned long long>(r.executed),
+          static_cast<unsigned long long>(r.clock_reads),
+          r.ticks_checked ? "branch count checked at every event" : "branch counts not checked",
+          r.seconds);
+  return r.exit_code;
+}
+
 }  // namespace td
 
 int main(int argc, char** argv) {
@@ -86,6 +131,7 @@ int main(int argc, char** argv) {
   int sub_argc = argc - 2;
   char** sub_argv = argv + 2;
   if (cmd == "record") return td::cmd_record(sub_argc, sub_argv);
+  if (cmd == "replay") return td::cmd_replay(sub_argc, sub_argv);
   if (cmd == "dump") return td::cmd_dump(sub_argc, sub_argv);
   if (cmd == "bench") return td::cmd_bench(sub_argc, sub_argv);
   if (cmd == "envcheck") return td::cmd_envcheck();

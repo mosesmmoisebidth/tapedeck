@@ -86,6 +86,13 @@ const Blob* Event::find_blob(BlobTag tag, uint64_t key) const {
   return nullptr;
 }
 
+const Blob* Event::find_blob(BlobTag tag) const {
+  for (const Blob& b : blobs) {
+    if (b.tag == tag) return &b;
+  }
+  return nullptr;
+}
+
 TraceWriter::~TraceWriter() { close(); }
 
 bool TraceWriter::open(const std::string& path) {

@@ -15,6 +15,10 @@ recording backwards: `order_price` was written by `quote_order()` from `fair`, `
 written by `on_quote()` from `last_ask`, and `last_ask` was written here, as `0`, from a
 damaged line of market data (`ask = 0` in the locals). Each step took a few milliseconds.*
 
+**Demo video (2 minutes):** [docs/media/tapedeck-demo.mp4](docs/media/tapedeck-demo.mp4) shows
+recording, replay, the studio controls (run and step forwards and backwards, breakpoints,
+"who wrote it?"), the gdb server, threads and recording speed, all from real runs.
+
 > **Status:** recording (with common calls recorded inside the process), exact replay
 > (including multithreaded programs and child processes: shells, pipelines, `subprocess`),
 > exact signal delivery, reverse execution, the desktop debugger and a gdb server work. Next: more speed. See the [roadmap](docs/PLAN.md), and

@@ -17,7 +17,8 @@ damaged line of market data (`ask = 0` in the locals). Each step took a few mill
 
 > **Status:** recording (with common calls recorded inside the process), exact replay
 > (including multithreaded programs), exact signal delivery, reverse execution, the desktop
-> debugger and a gdb server work. Next: more speed. See the [roadmap](docs/PLAN.md).
+> debugger and a gdb server work. Next: more speed. See the [roadmap](docs/PLAN.md), and
+> [how it works](docs/DESIGN.md) for the mechanisms in detail.
 
 ## Why
 

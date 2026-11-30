@@ -17,10 +17,25 @@ endif()
 
 add_executable(tapedeck
   src/main.cpp
+  src/bench.cpp
+  src/dump.cpp
   src/envcheck.cpp
   src/perf_ticks.cpp
+  src/recorder.cpp
+  src/syscalls.cpp
+  src/trace.cpp
   src/util.cpp
   asm/calibrate.S)
 target_include_directories(tapedeck PRIVATE src)
 target_compile_definitions(tapedeck PRIVATE TAPEDECK_VERSION="${PROJECT_VERSION}")
 target_compile_options(tapedeck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wshadow>)
+
+# Small programs the tests record.
+enable_testing()
+foreach(prog hello rdtsc files loop)
+  add_executable(td_test_${prog} tests/programs/${prog}.c)
+  set_target_properties(td_test_${prog} PROPERTIES
+    OUTPUT_NAME ${prog}
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+endforeach()
+add_test(NAME smoke COMMAND bash ${CMAKE_SOURCE_DIR}/tests/smoke.sh ${CMAKE_BINARY_DIR})

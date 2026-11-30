@@ -60,6 +60,7 @@ Marker marker_for(const Event& e) {
     case EventKind::kExit: return {"exit", "process"};
     case EventKind::kExec: return {"exec", "process"};
     case EventKind::kSwitch:
+      if (e.switch_reason == kSwitchVfork) return {"waits for its vfork child", "thread"};
       return {e.switch_reason == kSwitchBlocked ? "waits in " + syscall_name(e.nr) + "()" : "time slice over", "thread"};
   }
   return {"?", "other"};

@@ -16,8 +16,8 @@ written by `on_quote()` from `last_ask`, and `last_ask` was written here, as `0`
 damaged line of market data (`ask = 0` in the locals). Each step took a few milliseconds.*
 
 > **Status:** recording (with common calls recorded inside the process), exact replay
-> (including multithreaded programs), exact signal delivery, reverse execution, the desktop
-> debugger and a gdb server work. Next: more speed. See the [roadmap](docs/PLAN.md), and
+> (including multithreaded programs and child processes: shells, pipelines, `subprocess`),
+> exact signal delivery, reverse execution, the desktop debugger and a gdb server work. Next: more speed. See the [roadmap](docs/PLAN.md), and
 > [how it works](docs/DESIGN.md) for the mechanisms in detail.
 
 ## Why
@@ -126,6 +126,10 @@ stack shows the parser in `main()` that accepted a line with no ask price. See
   (350,003, then 299,991, then 350,004); each replay loses exactly the same ones. A producer
   and two consumers on a mutex and condition variables (1,500 blocking hand-offs) replay with
   the same split of work every time.
+- Programs that start child processes replay too, each child with its own memory: a shell
+  pipeline (`echo hi | tr a-z A-Z`), a `$(...)` subshell, Python's `subprocess.run` and
+  `os.posix_spawn` (whose `clone(CLONE_VFORK)` keeps the parent waiting inside the call
+  until the child execs). 10 replays in a row of each match event for event.
 - A watchpoint on a variable written 20 times stops on the same 20 writes going backwards
   from the end, each at the identical moment. 300 steps forward then 300 reverse-steps across
   system calls visit the same moments.

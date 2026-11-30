@@ -107,6 +107,7 @@ std::string format_event(const Event& e) {
       if (e.switch_reason == kSwitchBlocked) {
         return "gives up the CPU: waiting in " + syscall_name(e.nr) + "()";
       }
+      if (e.switch_reason == kSwitchVfork) return "gives up the CPU: waits for its vfork child to exec or exit";
       return strprintf("gives up the CPU: time slice over  at 0x%llx", static_cast<unsigned long long>(e.rip));
   }
   return "?";

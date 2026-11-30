@@ -115,6 +115,15 @@ replay_same() {
     bad "replay of $name: recorded '$rec' ($rrc), replayed '$rep' ($prc)"; cat "$T/r-$name.err"
   fi
 }
+# Child processes: fork with a pipe back, posix_spawn (clone with
+# CLONE_VFORK), a shell pipeline and Python's subprocess. Each child is
+# replayed too, with its own memory, and output shows only what reached the
+# terminal (a child's fd 1 may be a pipe).
+replay_same spawn "$P/spawn"
+replay_same sh-pipe sh -c 'echo hi | tr a-z A-Z; echo done'
+if command -v python3 > /dev/null; then
+  replay_same subprocess python3 -c 'import subprocess; print(subprocess.run(["echo","child"],capture_output=True).stdout)'
+fi
 replay_same hello "$P/hello"
 replay_same date date
 replay_same random "$P/random"

@@ -53,10 +53,26 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 
 ## Phases
 
-Done: Phases 0 to 7, the first part of Phase 8 and tapedeck studio. Open items: child
-processes (fork), checkpoints inside multithreaded stretches (today going back there replays
-from the last single-threaded checkpoint), a thread exiting with pthread_exit while it is the
-process's first thread, and replaying buffered calls without a stop each.
+Done: Phases 0 to 7, most of Phase 8, child processes, and tapedeck studio. Open items:
+checkpoints while there are several threads or processes (today going back there replays
+from the last checkpoint before them), a child process killed by a signal, a thread exiting
+with pthread_exit while it is the process's first thread, and replaying buffered calls
+without a stop each.
+
+### Child processes (done)
+The recorder schedules child processes like threads, one at a time. A vfork (`posix_spawn`,
+Python's `subprocess`: `clone` with `CLONE_VFORK`) keeps the parent waiting inside the call
+until the child has exec'd, so the recorder writes the call and the child's start as soon as
+the child exists, then a "waits for its vfork child" switch, and runs the child. Writes and
+opens count as calls that may block while more than one thread or process is alive (a full
+pipe whose reader is stopped). In replay each parked thread remembers its process and the
+memory handle follows the current thread; fork is made for real and the child gets its
+recorded id (as the result, and where `CLONE_CHILD_SETTID` points in the child's memory); a
+vfork is made as a plain `clone` while the parent stays parked, which is how the recording
+ran it; a child's exit ends only that process; the kernel's SIGCHLD is dropped and the
+recorded one delivered at its moment. Writes that reached the program's original stdout or
+stderr are marked at record time (by device and inode, whatever the fd), so replay output is
+exactly what the terminal showed.
 
 ### tapedeck studio (done)
 A desktop debugger built with Dear ImGui (docking) on SDL2 and OpenGL 3, Zydis for

@@ -144,6 +144,15 @@ made for real and the program is given the recorded thread id, as the result and
 memory clone writes it to. A data race that loses a different number of updates on every run
 replays losing exactly the same ones.
 
+**Child processes** are scheduled the same way. A vfork (`posix_spawn`) keeps the parent
+waiting inside the call until the child has exec'd, so the recorder writes the call and the
+child's start as soon as the child exists and runs the child. In replay, each parked thread
+remembers its process and the memory handle follows the current thread; the vfork is made as a
+plain `clone` while the parent stays parked, as it was in the recording; a child's exit ends
+only that process. Writes are marked at record time if they reached the program's original
+stdout or stderr (compared by device and inode), so replay prints exactly what the terminal
+showed, even when a child's fd 1 is a pipe.
+
 ## 7. Front ends
 
 - **tapedeck studio** (`studio/`): Dear ImGui on SDL2 and OpenGL 3, Zydis for disassembly,
@@ -165,7 +174,7 @@ replay must match the recording event for event, with branch counts checked at e
 
 ## Limits
 
-Child processes (fork) record but do not replay yet. Checkpoints are taken while the program
-has one thread, so going backwards inside a multithreaded stretch replays from the last
-single-threaded checkpoint. Programs that install their own seccomp filters may need
-`--no-buffer`.
+Checkpoints are taken while the program is a single thread in a single process, so going
+backwards inside a multithreaded stretch, or while child processes run, replays from the last
+checkpoint before them. A child process killed by a signal is not handled in replay yet.
+Programs that install their own seccomp filters may need `--no-buffer`.

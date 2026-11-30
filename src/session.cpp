@@ -168,8 +168,11 @@ struct ReplaySession::Impl {
     bool pending_emulated = false;
     int inject_pending = 0;
     bool emu_entry = false;
+    pid_t proc = -1;  // the process it belongs to (its first thread's id)
   };
   std::map<uint32_t, Parked> parked;  // keyed by the recorded thread id
+  pid_t cur_proc = -1;  // the process of the current thread
+  pid_t mem_proc = -1;  // the process `mem` is open on
 
   // One stop per emulated call (see resume_raw): the program runs under
   // PTRACE_SYSEMU, so the kernel stops at each call's entry and never makes
@@ -240,6 +243,7 @@ struct ReplaySession::Impl {
     p.pending_emulated = st.pending_emulated;
     p.inject_pending = st.inject_pending;
     p.emu_entry = emu_entry;
+    p.proc = cur_proc;
   }
 
   void load_current(Parked& p) {
@@ -257,6 +261,15 @@ struct ReplaySession::Impl {
     st.pending_emulated = p.pending_emulated;
     st.inject_pending = p.inject_pending;
     emu_entry = p.emu_entry;
+    cur_proc = p.proc;
+    // Another process: its own memory.
+    if (cur_proc != mem_proc && pid > 0) {
+      if (mem.open(pid)) {
+        mem_proc = cur_proc;
+      } else {
+        diverge("cannot open the memory of the next process");
+      }
+    }
   }
 
   // Makes the thread recorded as `rec` the current one; the old one is parked.
@@ -297,6 +310,32 @@ struct ReplaySession::Impl {
     if (rec == cur_tid) return pid;
     auto it = parked.find(rec);
     return it == parked.end() ? 0 : it->second.pid;
+  }
+
+  // Where a signal the program sends (kill, tgkill, tkill) goes in the
+  // replay: recorded process and thread ids become the replay's. A process's
+  // id is its first thread's. False if the target is not one of the
+  // program's own (the call is then answered from the trace).
+  bool signal_target(const Event& e, uint64_t* a0, uint64_t* a1) const {
+    auto r0 = static_cast<uint32_t>(e.args[0]);
+    auto r1 = static_cast<uint32_t>(e.args[1]);
+    auto proc = [&](uint32_t rec) -> pid_t { return rec == rec_pid ? leader : replay_tid(rec); };
+    if (e.nr == SYS_kill) {
+      if (static_cast<int32_t>(r0) <= 0 || !proc(r0)) return false;
+      *a0 = static_cast<uint64_t>(proc(r0));
+      return true;
+    }
+    if (e.nr == SYS_tgkill) {
+      if (!proc(r0) || !replay_tid(r1)) return false;
+      *a0 = static_cast<uint64_t>(proc(r0));
+      *a1 = static_cast<uint64_t>(replay_tid(r1));
+      return true;
+    }
+    if (e.nr == SYS_tkill && replay_tid(r0)) {
+      *a0 = static_cast<uint64_t>(replay_tid(r0));
+      return true;
+    }
+    return false;
   }
 
   Moment moment() const {
@@ -377,12 +416,6 @@ struct ReplaySession::Impl {
       env.push_back(e.substr(start, end - start));
       start = end + 1;
     }
-    for (const Event& x : ev) {
-      if (x.kind == EventKind::kThreadStart && x.new_process) {
-        *error = "this recording starts a child process; replaying those is not supported yet (threads are)";
-        return false;
-      }
-    }
     if (ev.empty() || ev[0].kind != EventKind::kSyscall || ev[0].nr != SYS_execve ||
         !ev[0].find_blob(BlobTag::kStringArg, 0)) {
       *error = "the recording does not start with the program's execve";
@@ -409,6 +442,10 @@ struct ReplaySession::Impl {
         if (stop_of_its_own && dirty.erase(x.tid)) flush_at[i] = buf[x.tid];
         if (x.kind == EventKind::kSyscall && x.nr == 1000) buf[x.tid] = x.args[0];
         if (x.kind == EventKind::kExec) buf.erase(x.tid);
+        // A child process starts with a copy of its parent's buffer.
+        if (x.kind == EventKind::kThreadStart && x.new_process && buf.count(x.parent_tid)) {
+          buf[x.tid] = buf[x.parent_tid];
+        }
       }
     }
     natural.assign(ev.size(), false);
@@ -457,6 +494,7 @@ struct ReplaySession::Impl {
   bool start(std::string* error) {
     pid = launch_traced(spec);
     leader = pid;
+    cur_proc = pid;
     if (pid < 0) {
       *error = strprintf("fork failed: %s", strerror(errno));
       return false;
@@ -467,7 +505,7 @@ struct ReplaySession::Impl {
       return false;
     }
     long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEFORK |
-                   PTRACE_O_TRACECLONE;
+                   PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE;
     if (ptrace(PTRACE_SETOPTIONS, pid, nullptr, reinterpret_cast<void*>(options)) != 0) {
       *error = strprintf("PTRACE_SETOPTIONS failed: %s", strerror(errno));
       return false;
@@ -510,15 +548,23 @@ struct ReplaySession::Impl {
   }
 
   void kill_active() {
-    if (!exited && leader > 0 && !is_checkpoint(leader)) {
-      kill(leader, SIGKILL);
+    // The program's child processes first (they outlive their parent).
+    std::set<pid_t> children;
+    for (const auto& [rec, p] : parked) {
+      if (p.proc > 0 && p.proc != leader) children.insert(p.proc);
+    }
+    if (cur_proc > 0 && cur_proc != leader && pid > 0) children.insert(cur_proc);
+    for (pid_t c : children) kill(c, SIGKILL);
+    bool main_alive = !exited && leader > 0 && !is_checkpoint(leader);
+    if (main_alive) kill(leader, SIGKILL);
+    if (main_alive || !children.empty()) {
       // Reap every thread; the first thread of a process is reported last.
       std::vector<pid_t> tids;
-      if (pid > 0 && pid != leader) tids.push_back(pid);
+      if (pid > 0 && pid != leader && (main_alive || cur_proc != leader)) tids.push_back(pid);
       for (const auto& [rec, p] : parked) {
-        if (p.pid > 0 && p.pid != leader) tids.push_back(p.pid);
+        if (p.pid > 0 && p.pid != leader && (main_alive || p.proc != leader)) tids.push_back(p.pid);
       }
-      tids.push_back(leader);
+      if (main_alive) tids.push_back(leader);
       for (pid_t t : tids) {
         int s = 0;
         while (waitpid(t, &s, __WALL) == t && !(WIFEXITED(s) || WIFSIGNALED(s))) {
@@ -528,6 +574,8 @@ struct ReplaySession::Impl {
     parked.clear();
     pid = -1;
     leader = -1;
+    cur_proc = -1;
+    mem_proc = -1;
     mem.close();
   }
 
@@ -543,9 +591,10 @@ struct ReplaySession::Impl {
     if (group_exiting && !parked.empty()) {
       // exit_group ends every thread. Reap the others first; the process's
       // first thread is reported last, so it is waited for last.
+      // (Only the threads of the first process: child processes go on.)
       std::vector<pid_t> tids;
       for (const auto& [rec, p] : parked) {
-        if (p.pid != leader) tids.push_back(p.pid);
+        if (p.pid != leader && p.proc == leader) tids.push_back(p.pid);
       }
       if (pid != leader) tids.push_back(pid);
       for (pid_t t : tids) {
@@ -554,7 +603,9 @@ struct ReplaySession::Impl {
           ptrace(PTRACE_CONT, t, nullptr, nullptr);
         }
       }
-      parked.clear();
+      for (auto it = parked.begin(); it != parked.end();) {
+        it = it->second.proc == leader ? parked.erase(it) : std::next(it);
+      }
       pid = leader;
     }
     while (waitpid(pid, s, __WALL) < 0) {
@@ -637,7 +688,9 @@ struct ReplaySession::Impl {
       case StopKind::kSignal: deliver = on_signal(stop_sig); break;
       case StopKind::kEvent:
         if (stop_event == PTRACE_EVENT_EXEC) on_exec();
-        if (stop_event == PTRACE_EVENT_CLONE) on_clone();
+        if (stop_event == PTRACE_EVENT_CLONE || stop_event == PTRACE_EVENT_FORK || stop_event == PTRACE_EVENT_VFORK) {
+          on_clone();
+        }
         break;
       case StopKind::kNone: break;
     }
@@ -656,6 +709,12 @@ struct ReplaySession::Impl {
               (e ? format_event(*e) : std::string("nothing more")) + " here");
       return;
     }
+    bool new_process = stop_event != PTRACE_EVENT_CLONE;
+    if (e->new_process != new_process) {
+      diverge(std::string("the program started a ") + (new_process ? "process" : "thread") + ", the recording has " +
+              format_event(*e) + " here");
+      return;
+    }
     st.pos++;
     pid_t c = static_cast<pid_t>(child);
     int s = 0;
@@ -663,8 +722,39 @@ struct ReplaySession::Impl {
       diverge("the new thread did not start");
       return;
     }
+    // A child process: the kernel stored its id where CLONE_CHILD_SETTID
+    // points, in the child's own memory (glibc's fork keeps it in the thread
+    // descriptor). Give it the recorded id there. (For threads the memory is
+    // shared and the parent's exit does this.)
+    if (new_process && st.pending != kNoEvent) {
+      const Event& call = ev[st.pending];
+      uint64_t flags = call.nr == SYS_clone ? call.args[0] : 0;
+      if (call.nr == SYS_vfork || (flags & CLONE_VFORK)) {
+        // The vfork was made as a plain clone: the child starts with the
+        // argument registers of that clone. Give it the recorded ones.
+        user_regs_struct cr{};
+        if (get_regs(c, &cr)) {
+          cr.rdi = call.args[0];
+          cr.rsi = call.args[1];
+          cr.rdx = call.args[2];
+          cr.r10 = call.args[3];
+          cr.r8 = call.args[4];
+          cr.r9 = call.args[5];
+          set_regs(c, cr);
+        }
+      }
+      if ((flags & CLONE_CHILD_SETTID) && !(flags & CLONE_VM)) {
+        TraceeMem cm;
+        uint32_t rec_child = e->tid;
+        if (!cm.open(c) || !cm.write(call.args[3], &rec_child, sizeof rec_child)) {
+          diverge("cannot give the child process its recorded id");
+          return;
+        }
+      }
+    }
     Parked p;
     p.pid = c;
+    p.proc = new_process ? c : cur_proc;
     p.stop = StopKind::kSignal;  // its first SIGSTOP; resuming discards it
     p.handled = true;
     if (ticks_checked) p.counter.open(c, ticks_config, /*enable_on_exec=*/false);
@@ -686,9 +776,18 @@ struct ReplaySession::Impl {
     for (int guard = 0; guard < 1000000; ++guard) {
       handle_all();
       if (diverged || exited) return false;
+      const Event* e = peek();
+      // This thread's vfork returned its child; in the recording it waited
+      // here until the child exec'd or exited. The child runs next.
+      if (e && e->kind == EventKind::kSwitch && e->tid == cur_tid && e->switch_reason == kSwitchVfork &&
+          stop == StopKind::kSyscallExit && st.pending == kNoEvent) {
+        st.pos++;
+        const Event* next = peek();
+        if (next && !switch_to(next->tid)) return false;
+        continue;
+      }
       // The recording preempted this thread somewhere ahead: run it to exactly
       // that moment, then hand the CPU to the thread of the next event.
-      const Event* e = peek();
       if (e && e->kind == EventKind::kSwitch && e->tid == cur_tid && e->switch_reason == kSwitchPreempted &&
           stop != StopKind::kSyscallEntry && deliver == 0) {
         user_regs_struct want{};
@@ -1101,20 +1200,18 @@ struct ReplaySession::Impl {
     size_t idx = st.pos++;
     preload_flush(idx);
     ReplayMode mode = record_blocks(e->nr) ? ReplayMode::kEmulate : replay_mode(e->nr);
+    bool makes_child = e->nr == SYS_clone || e->nr == SYS_fork || e->nr == SYS_vfork;
+    uint64_t sig_a0 = 0, sig_a1 = 0;
+    bool sig_ours = mode == ReplayMode::kSignalSelf && signal_target(*e, &sig_a0, &sig_a1);
     if (emu_entry) {
       // Stopped under PTRACE_SYSEMU, so the call will not be made. Most are
       // answered from the trace anyway; the rest must be made for real.
       bool real = true;
-      uint32_t a0 = static_cast<uint32_t>(e->args[0]);
-      uint32_t a1 = static_cast<uint32_t>(e->args[1]);
       switch (mode) {
         case ReplayMode::kEmulate: real = false; break;
         case ReplayMode::kMmap: real = e->ret >= 0; break;
-        case ReplayMode::kSignalSelf:
-          real = (e->nr == SYS_tgkill && a0 == rec_pid && replay_tid(a1)) || (e->nr == SYS_kill && a0 == rec_pid) ||
-                 (e->nr == SYS_tkill && replay_tid(a0));
-          break;
-        case ReplayMode::kUnsupported: real = e->nr == SYS_clone && (e->args[0] & CLONE_THREAD); break;
+        case ReplayMode::kSignalSelf: real = sig_ours; break;
+        case ReplayMode::kUnsupported: real = makes_child; break;
         default: break;
       }
       if (real && !reenter_for_real()) return;
@@ -1153,33 +1250,39 @@ struct ReplaySession::Impl {
           changed = true;
         }
         break;
-      case ReplayMode::kSignalSelf: {
-        // Signals the program sends itself (or one of its threads) must reach
-        // the replayed process, whose ids differ from the recorded ones.
-        uint32_t a0 = static_cast<uint32_t>(e->args[0]);
-        uint32_t a1 = static_cast<uint32_t>(e->args[1]);
-        if (e->nr == SYS_tgkill && a0 == rec_pid && replay_tid(a1)) {
-          r.rdi = static_cast<uint64_t>(leader);
-          r.rsi = static_cast<uint64_t>(replay_tid(a1));
-          changed = true;
-        } else if (e->nr == SYS_kill && a0 == rec_pid) {
-          r.rdi = static_cast<uint64_t>(leader);
-          changed = true;
-        } else if (e->nr == SYS_tkill && replay_tid(a0)) {
-          r.rdi = static_cast<uint64_t>(replay_tid(a0));
+      case ReplayMode::kSignalSelf:
+        // Signals the program sends to itself, its threads or its child
+        // processes must reach their replayed counterparts, whose ids differ
+        // from the recorded ones.
+        if (sig_ours) {
+          r.rdi = sig_a0;
+          if (e->nr == SYS_tgkill) r.rsi = sig_a1;
           changed = true;
         } else {
           emulate = true;
         }
         break;
-      }
       case ReplayMode::kUnsupported:
-        if (e->nr == SYS_clone && (e->args[0] & CLONE_THREAD)) {
-          mode = ReplayMode::kCloneThread;  // performed for real; see on_clone()
-          break;
+        if (!makes_child) {
+          diverge("the program made " + syscall_name(e->nr) + "(), which tapedeck cannot replay");
+          return;
         }
-        diverge("the program starts a child process; replaying those is not supported yet (threads are)");
-        return;
+        mode = ReplayMode::kCloneThread;  // performed for real; see on_clone()
+        if (e->nr == SYS_vfork || (e->nr == SYS_clone && (e->args[0] & CLONE_VFORK))) {
+          // Made without CLONE_VFORK, so the call returns at once. The parent
+          // then stays parked, as in the recording, until the child has
+          // exec'd or exited, so sharing memory in between is as safe as it
+          // was. (Registers get their recorded values back afterwards.)
+          if (e->nr == SYS_vfork) {
+            r.orig_rax = SYS_clone;
+            r.rdi = CLONE_VM | SIGCHLD;
+            r.rsi = r.rdx = r.r10 = r.r8 = 0;
+          } else {
+            r.rdi &= ~static_cast<uint64_t>(CLONE_VFORK);
+          }
+          changed = true;
+        }
+        break;
       default:
         break;
     }
@@ -1191,24 +1294,45 @@ struct ReplaySession::Impl {
       diverge("cannot set the registers");
       return;
     }
-    if (e->nr == SYS_exit_group && !parked.empty()) group_exiting = true;
-    if (e->nr == SYS_exit && !parked.empty()) {
-      // This thread ends here while the others go on.
+    bool siblings = false;  // other threads of this process are parked
+    for (const auto& [rec, p] : parked) siblings = siblings || p.proc == cur_proc;
+    if (e->nr == SYS_exit_group && cur_proc == leader && siblings) group_exiting = true;
+    bool child_ends = cur_proc != leader && (e->nr == SYS_exit_group || (e->nr == SYS_exit && !siblings));
+    if (child_ends || (e->nr == SYS_exit && !parked.empty())) {
+      // This thread, or this child process, ends here while the others go on.
+      std::vector<std::pair<uint32_t, pid_t>> dying{{cur_tid, pid}};
+      if (e->nr == SYS_exit_group) {
+        for (const auto& [rec, p] : parked) {
+          if (p.proc == cur_proc) dying.push_back({rec, p.pid});
+        }
+      }
       if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) != 0) {
         diverge("cannot resume an exiting thread");
         return;
       }
-      int s = 0;
-      while (waitpid(pid, &s, __WALL) == pid && !(WIFEXITED(s) || WIFSIGNALED(s))) {
-        ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr);
+      for (const auto& [rec, t] : dying) {
+        int s = 0;
+        while (waitpid(t, &s, __WALL) == t && !(WIFEXITED(s) || WIFSIGNALED(s))) {
+          ptrace(t == pid ? PTRACE_SYSCALL : PTRACE_CONT, t, nullptr, nullptr);
+        }
       }
-      const Event* x = peek();
-      if (!x || x->kind != EventKind::kExit || x->tid != cur_tid) {
+      // The recording lists their exits in the order it saw them.
+      std::set<uint32_t> recs;
+      for (const auto& d : dying) recs.insert(d.first);
+      size_t first = st.pos;
+      while (const Event* x = peek()) {
+        if (x->kind != EventKind::kExit || !recs.count(x->tid)) break;
+        st.pos++;
+      }
+      if (st.pos == first) {
+        const Event* x = peek();
         diverge("a thread ended, but the recording has " + (x ? format_event(*x) : std::string("nothing more")) +
                 " here");
         return;
       }
-      st.pos++;
+      for (const auto& d : dying) {
+        if (d.first != cur_tid) parked.erase(d.first);
+      }
       drop_current_and_switch();
       return;
     }
@@ -1271,9 +1395,13 @@ struct ReplaySession::Impl {
                             static_cast<long long>(e.ret)));
           return;
         }
+        // fork and vfork take no flags; a child process's CLONE_CHILD_SETTID
+        // points into its own memory and was handled in on_clone().
+        uint64_t flags = e.nr == SYS_clone ? e.args[0] : 0;
         uint32_t rec_child = static_cast<uint32_t>(e.ret);
-        if (e.args[0] & CLONE_PARENT_SETTID) mem.write(e.args[2], &rec_child, sizeof rec_child);
-        if (e.args[0] & CLONE_CHILD_SETTID) mem.write(e.args[3], &rec_child, sizeof rec_child);
+        if (flags & CLONE_PARENT_SETTID) mem.write(e.args[2], &rec_child, sizeof rec_child);
+        if ((flags & CLONE_CHILD_SETTID) && (flags & CLONE_VM)) mem.write(e.args[3], &rec_child, sizeof rec_child);
+        restore_args();  // a vfork was made as a plain clone
         r.rax = static_cast<uint64_t>(e.ret);
         if (!set_regs(pid, r)) diverge("cannot set the registers");
         return;
@@ -1301,6 +1429,7 @@ struct ReplaySession::Impl {
 
   void on_exec() {
     st.launched = true;
+    mem_proc = cur_proc;
     if (!mem.open(pid)) {
       diverge("cannot open the program's memory");
       return;
@@ -1312,7 +1441,8 @@ struct ReplaySession::Impl {
     }
     st.pos++;
     std::string err;
-    if (patch_vdso(pid, mem, &err, &gadget) < 0) {
+    uint64_t child_gadget = 0;  // checkpoints use the gadget of the first process only
+    if (patch_vdso(pid, mem, &err, cur_proc == leader ? &gadget : &child_gadget) < 0) {
       diverge("cannot patch the vDSO: " + err);
       return;
     }
@@ -1371,8 +1501,11 @@ struct ReplaySession::Impl {
       }
     }
     const Event* e = peek();
-    // The program cannot have children of its own in a replay we support, so a
-    // SIGCHLD the recording does not have comes from our own bookkeeping.
+    // The kernel's own SIGCHLD (a child process of the program changed state,
+    // or one of our checkpoints did) arrives whenever the replay's child does
+    // something, not when the recording had it. The recorded one is delivered
+    // by us at its recorded moment, so the kernel's is dropped.
+    if (sig == SIGCHLD && si.si_code >= CLD_EXITED && si.si_code <= CLD_CONTINUED) return 0;
     if (sig == SIGCHLD && (!e || e->kind != EventKind::kSignal || e->signo != SIGCHLD)) return 0;
     if (!e || e->kind != EventKind::kSignal || e->signo != sig) {
       diverge("the program received " + signal_name(sig) + ", the recording has " +
@@ -1460,10 +1593,14 @@ struct ReplaySession::Impl {
     ::close(fd);
   }
 
+  // Shows what the recorded program wrote to its terminal (its original
+  // stdout or stderr: the recorder marks those writes, whatever the fd; a
+  // child's fd 1 may be a pipe).
   void echo_output(size_t idx, const Event& e) {
     if (!opt.on_output || e.ret <= 0) return;
-    int fd = static_cast<int>(e.args[0]);
-    if (fd != 1 && fd != 2) return;
+    const Blob* to = e.find_blob(BlobTag::kEcho);
+    if (!to) return;
+    int fd = static_cast<int>(to->key);
     auto out = [&](uint64_t addr, uint64_t len) {
       std::vector<char> buf(static_cast<size_t>(std::min<uint64_t>(len, 1 << 20)));
       while (len > 0) {
@@ -1595,6 +1732,8 @@ struct ReplaySession::Impl {
     counter = TicksCounter();
     pid = c;
     leader = c;
+    cur_proc = c;
+    mem_proc = c;
     cur_tid = cp.moment.tid;
     group_exiting = false;
     exited = false;
@@ -1998,7 +2137,8 @@ struct ReplaySession::Impl {
     // Events with no stop of their own: a thread starting happens inside its
     // clone call, a thread ending inside its exit call, and a time-slice
     // switch at an exact point in the code.
-    if ((e.kind == EventKind::kThreadStart || e.kind == EventKind::kExit) && index > 0) {
+    bool vfork_wait = e.kind == EventKind::kSwitch && e.switch_reason == kSwitchVfork;
+    if ((e.kind == EventKind::kThreadStart || e.kind == EventKind::kExit || vfork_wait) && index > 0) {
       return run_to_event(index - 1);
     }
     if (e.kind == EventKind::kSwitch && e.switch_reason == kSwitchPreempted) {

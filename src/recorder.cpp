@@ -168,11 +168,7 @@ bool may_block(const Event& e) {
     // (stopped) thread or process; opening a FIFO waits for its other end.
     case SYS_write: case SYS_writev: case SYS_sendto: case SYS_sendmsg: case SYS_sendmmsg:
     case SYS_open: case SYS_openat: case SYS_msgsnd:
-    // vfork: the parent waits inside the call until the child execs or exits.
-    case SYS_vfork:
       return true;
-    case SYS_clone:
-      return (e.args[0] & CLONE_VFORK) != 0;
     case SYS_fcntl:
       return e.args[1] == F_SETLKW || e.args[1] == F_OFD_SETLKW;
     default:
@@ -224,6 +220,7 @@ class Recorder {
   void on_syscall_stop(Thread& t);
   void finish_syscall(Thread& t);
   void write_start(Thread& c);
+  void mark_terminal_output(Thread& t, Event& e);
   void flush_buffer(Thread& t);
   bool leave_preload(Thread& t);
   void maybe_patch(Thread& t, Event& e);
@@ -254,6 +251,11 @@ class Recorder {
   pid_t running_ = -1;          // the thread on the CPU, or -1
   std::vector<std::pair<pid_t, int>> deferred_exits_;  // threads that ended while being stepped
   PatchState patch_;
+  // The program's original stdout and stderr (at its first exec), to tell
+  // which writes reached them.
+  bool out_ok_[2] = {false, false};
+  dev_t out_dev_[2] = {0, 0};
+  ino_t out_ino_[2] = {0, 0};
   uint64_t stops_ = 0;  // ptrace stops seen by the main loop (for TAPEDECK_DEBUG_PRELOAD)
   double patch_seconds_ = 0, wait_seconds_ = 0, mapping_seconds_ = 0;
   std::deque<pid_t> runq_;      // runnable threads, round robin
@@ -439,6 +441,7 @@ void Recorder::on_syscall_stop(Thread& t) {
         capture_mapping(t.tid, e);
         mapping_seconds_ += now_seconds() - m0;
       }
+      mark_terminal_output(t, e);
     }
     // The event goes into the trace when the thread runs user code again:
     // now if it holds the CPU, else when it next gets it.
@@ -466,6 +469,21 @@ void Recorder::finish_syscall(Thread& t) {
     auto it = threads_.find(t.started_child);
     if (it != threads_.end()) write_start(*it->second);
     t.started_child = 0;
+  }
+}
+
+// A write that reached the program's original stdout or stderr is marked, so
+// replay shows exactly the output the terminal got. The fd number does not
+// tell: a child process's fd 1 may be a pipe, and fd 3 may be the terminal.
+void Recorder::mark_terminal_output(Thread& t, Event& e) {
+  if (e.ret <= 0 || !(e.nr == SYS_write || e.nr == SYS_writev || e.nr == SYS_pwrite64 || e.nr == SYS_pwritev)) return;
+  struct stat sb {};
+  if (stat(strprintf("/proc/%d/fd/%d", t.tid, static_cast<int>(e.args[0])).c_str(), &sb) != 0) return;
+  for (int i = 0; i < 2; ++i) {
+    if (out_ok_[i] && sb.st_dev == out_dev_[i] && sb.st_ino == out_ino_[i]) {
+      e.blobs.push_back({BlobTag::kEcho, static_cast<uint64_t>(i + 1), ""});
+      return;
+    }
   }
 }
 
@@ -829,7 +847,7 @@ void Recorder::switch_away(Thread& t, uint8_t reason) {
   e.kind = EventKind::kSwitch;
   e.tid = static_cast<uint32_t>(t.tid);
   e.switch_reason = reason;
-  if (reason == kSwitchBlocked) {
+  if (reason != kSwitchPreempted) {
     e.ticks = t.pending.ticks;
     e.rip = t.pending.rip;
     e.nr = t.pending.nr;
@@ -873,6 +891,14 @@ void Recorder::schedule(Thread& t) {
 void Recorder::on_ptrace_event(Thread& t, int event) {
   switch (event) {
     case PTRACE_EVENT_EXEC: {
+      if (t.tid == main_pid_ && !launched_) {
+        for (int i = 0; i < 2; ++i) {
+          struct stat sb {};
+          out_ok_[i] = stat(strprintf("/proc/%d/fd/%d", t.tid, i + 1).c_str(), &sb) == 0;
+          out_dev_[i] = sb.st_dev;
+          out_ino_[i] = sb.st_ino;
+        }
+      }
       if (t.tid == main_pid_) launched_ = true;
       // A new program: its preload (if any) announces a new buffer. A filter
       // from before stays on, so the thread still runs freely between stops.
@@ -1238,10 +1264,7 @@ RecordResult Recorder::run() {
     int deliver = 0;
     if (sig == kSyscallStopSig || (sig == SIGTRAP && event == PTRACE_EVENT_SECCOMP)) {
       on_syscall_stop(t);
-      // A vfork hands over even with one thread: the child it makes must run
-      // while the parent waits inside the call.
-      bool vfork = t.pending.nr == SYS_vfork || (t.pending.nr == SYS_clone && (t.pending.args[0] & CLONE_VFORK));
-      if (t.in_syscall && t.record_pending && (multi_threaded() || vfork) && may_block(t.pending)) {
+      if (t.in_syscall && t.record_pending && multi_threaded() && may_block(t.pending)) {
         switch_away(t, kSwitchBlocked);
         t.state = TState::kInSyscall;
         resume(t, 0);  // into the system call; it may sleep there while others run
@@ -1249,6 +1272,22 @@ RecordResult Recorder::run() {
       }
     } else if (sig == SIGTRAP && event != 0) {
       on_ptrace_event(t, event);
+      if (event == PTRACE_EVENT_VFORK && t.record_pending) {
+        // vfork: the parent now waits inside the call until the child execs or
+        // exits, so the child must run. The call is complete as far as the
+        // program can tell (its result is the child's id): write it, then the
+        // child's start, then a switch that parks the parent here.
+        t.pending.ret = static_cast<int64_t>(t.started_child);
+        t.pending.returned = true;
+        write(t.pending);
+        t.record_pending = false;
+        if (auto it = threads_.find(t.started_child); it != threads_.end()) write_start(*it->second);
+        t.started_child = 0;
+        switch_away(t, kSwitchVfork);
+        t.state = TState::kInSyscall;
+        resume(t, 0);
+        continue;
+      }
     } else if (sig == kTicksInterruptSignal) {
       siginfo_t si{};
       ptrace(PTRACE_GETSIGINFO, t.tid, nullptr, &si);

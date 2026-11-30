@@ -20,7 +20,7 @@
 namespace td {
 
 inline constexpr char kTraceMagic[8] = {'T', 'A', 'P', 'E', 'D', 'E', 'C', 'K'};
-inline constexpr uint32_t kTraceVersion = 5;
+inline constexpr uint32_t kTraceVersion = 6;
 
 enum class EventKind : uint8_t {
   kExec = 1,         // the program image was replaced (execve succeeded)
@@ -35,6 +35,7 @@ enum class EventKind : uint8_t {
 // Why a thread gave up the CPU (kSwitch).
 inline constexpr uint8_t kSwitchPreempted = 0;  // its time slice ran out, at (ticks, registers)
 inline constexpr uint8_t kSwitchBlocked = 1;    // it entered a system call that may block (nr)
+inline constexpr uint8_t kSwitchVfork = 2;      // its vfork made a child; it waits until the child execs or exits
 
 enum class BlobTag : uint8_t {
   kStringArg = 1,    // key = argument index, data = the C string it pointed to
@@ -46,6 +47,7 @@ enum class BlobTag : uint8_t {
   kRegs = 7,         // data = user_regs_struct at the moment of a signal
   kSigInfo = 8,      // data = the siginfo_t the signal carried
   kPatch = 9,        // key = address, data = code tapedeck wrote there after this call (a patched libc site)
+  kEcho = 10,        // key = 1 or 2: this write reached the program's original stdout or stderr
 };
 
 struct Blob {

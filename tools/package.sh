@@ -30,7 +30,13 @@ cp "$src/docs/PLAN.md" "$out/$name/docs/"
 cp "$src/examples/strategy/"{market_maker.c,tape.csv,README.md} "$out/$name/examples/strategy/"
 cp "$src/studio/fonts/"*-OFL.txt "$out/$name/licenses/"
 tar -C "$out" -czf "$out/$name.tar.gz" "$name"
-(cd "$out" && sha256sum "$name.tar.gz" > SHA256SUMS)
+# The same files as a Debian/Ubuntu package (installs under /usr).
+deb=tapedeck_${version}_amd64.deb
+rm -f "$build/$deb"
+(cd "$build" && cpack -G DEB > /dev/null)
+cp "$build/$deb" "$out/"
+(cd "$out" && sha256sum "$name.tar.gz" "$deb" > SHA256SUMS)
 echo "$out/$name.tar.gz"
+echo "$out/$deb"
 ls -la "$out/$name/bin"
 cat "$out/SHA256SUMS"

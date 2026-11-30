@@ -134,6 +134,23 @@ stack shows the parser in `main()` that accepted a line with no ask price. See
 
 The tests are in [tests/](tests/): `ctest --test-dir build --output-on-failure`.
 
+## Install
+
+Prebuilt for x86-64 Linux with glibc 2.35 or newer (Ubuntu 22.04 and later), from the
+[releases](https://github.com/mosesmmoisebidth/tapedeck/releases):
+
+```
+# into ~/.local (checks the download against the release's SHA256SUMS)
+curl -fsSL https://raw.githubusercontent.com/mosesmmoisebidth/tapedeck/main/tools/install.sh | sh
+
+# or the Debian/Ubuntu package
+sudo apt install ./tapedeck_<version>_amd64.deb
+
+# or from source
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+cmake --install build --component tapedeck --prefix ~/.local
+```
+
 ## Quick start
 
 ```

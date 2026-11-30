@@ -54,3 +54,4 @@ add_executable(tapedeck-studio
 target_include_directories(tapedeck-studio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LIBDW_INCLUDE_DIRS})
 target_link_libraries(tapedeck-studio PRIVATE tapedeck_core imgui Zydis ${LIBDW_LIBRARIES} z pthread)
 target_compile_options(tapedeck-studio PRIVATE -Wall -Wextra)
+install(TARGETS tapedeck-studio RUNTIME DESTINATION bin COMPONENT tapedeck)

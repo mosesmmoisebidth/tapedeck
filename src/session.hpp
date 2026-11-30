@@ -87,6 +87,7 @@ class ReplaySession {
   uint64_t ticks() const;
   Moment moment() const;
   bool regs(user_regs_struct* r) const;
+  bool fpregs(user_fpregs_struct* f) const;  // x87 and SSE state
   bool read_memory(uint64_t addr, void* buf, size_t len) const;
   pid_t pid() const;
   size_t checkpoint_count() const;

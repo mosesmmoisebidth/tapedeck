@@ -53,7 +53,7 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 
 ## Phases
 
-Done: Phases 0 to 4 and tapedeck studio. Next: Phase 5 (gdb server), then 7 and 8.
+Done: Phases 0 to 5 and tapedeck studio. Next: Phase 7 (threads) and Phase 8 (speed).
 
 ### tapedeck studio (done)
 A desktop debugger built with Dear ImGui (docking) on SDL2 and OpenGL 3, Zydis for

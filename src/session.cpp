@@ -1532,6 +1532,9 @@ Moment ReplaySession::moment() const { return impl_->moment(); }
 bool ReplaySession::regs(user_regs_struct* r) const {
   return !impl_->exited && get_regs(impl_->pid, r);
 }
+bool ReplaySession::fpregs(user_fpregs_struct* f) const {
+  return !impl_->exited && ptrace(PTRACE_GETFPREGS, impl_->pid, nullptr, f) == 0;
+}
 bool ReplaySession::read_memory(uint64_t addr, void* buf, size_t len) const {
   return !impl_->exited && impl_->mem.is_open() && impl_->mem.read(addr, buf, len);
 }

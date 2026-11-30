@@ -13,9 +13,9 @@ press "run backwards", and land on the instruction that last wrote it.
 ran backwards and stopped on the `mov` that last wrote the variable, in `apply()`, called from
 `main()` line 14.*
 
-> **Status:** recording, exact replay, exact signal delivery, reverse execution and the
-> desktop debugger work. Next: a gdb server (for VS Code), multithreaded programs, and speed.
-> See the [roadmap](docs/PLAN.md).
+> **Status:** recording, exact replay, exact signal delivery, reverse execution, the desktop
+> debugger and a gdb server work. Next: multithreaded programs, and speed. See the
+> [roadmap](docs/PLAN.md).
 
 ## Why
 
@@ -55,6 +55,36 @@ every event, source with breakpoints, disassembly (Zydis), registers, call stack
 via elfutils), variables, memory and output, with run, step, next line and all of them
 backwards. The replay engine runs on its own thread, so the window stays responsive.
 
+**gdb.** `tapedeck gdb` replays the latest recording under stock gdb through the gdb remote
+protocol, so `break`, `watch`, `continue`, `step` and also `reverse-continue`, `reverse-step`,
+`reverse-next` and `reverse-finish` all work:
+
+```
+$ tapedeck gdb
+(gdb) break apply
+(gdb) continue
+Breakpoint 1, apply (amount=1) at watch.c:9
+(gdb) watch balance
+(gdb) continue
+Hardware watchpoint 2: balance
+Old value = 1000
+New value = 1001
+(gdb) reverse-continue
+...
+```
+
+A recorded crash stops at the fault, like a live debugger, and from there you can step
+backwards. `tapedeck serve -p 5555` runs the server alone, for any gdb front end. In VS Code
+(C/C++ extension), a launch configuration like this one connects to it; reverse commands go
+through the debug console as `-exec reverse-continue`. (This uses the same protocol that gdb
+uses; it has not been tested in VS Code yet.)
+
+```json
+{ "name": "tapedeck", "type": "cppdbg", "request": "launch",
+  "program": "${workspaceFolder}/build/tests/watch", "cwd": "${workspaceFolder}",
+  "MIMode": "gdb", "miDebuggerServerAddress": "localhost:5555" }
+```
+
 ## Verified
 
 - `date`, random bytes, 2,000 clock reads, `getpid`, a `SIGSEGV` crash, `ls`, `sort` and
@@ -66,6 +96,8 @@ backwards. The replay engine runs on its own thread, so the window stays respons
   from the end, each at the identical moment. 300 steps forward then 300 reverse-steps across
   system calls visit the same moments.
 - In the studio, "who wrote it?" from the end of a recording finds the write in 9 ms.
+- Stock gdb 12 drives a recording through `tapedeck gdb`: breakpoints and watchpoints in both
+  directions, backtraces, and a recorded `SIGSEGV` stopping at the fault.
 
 The tests are in [tests/](tests/): `ctest --test-dir build --output-on-failure`.
 
@@ -78,6 +110,7 @@ cmake -S . -B build && cmake --build build -j
 ./build/tapedeck replay            # replay the latest recording
 ./build/tapedeck dump              # every event in the trace
 ./build/tapedeck studio            # open it in the desktop debugger
+./build/tapedeck gdb               # or in gdb, with reverse execution
 ```
 
 Requirements: x86-64 Linux, kernel 5.3 or newer, g++ 11 or newer, CMake 3.20 or newer. Exact

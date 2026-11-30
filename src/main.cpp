@@ -27,6 +27,10 @@ void usage(FILE* f) {
           "             print a trace (default: the latest recording)\n"
           "  studio [TRACE_DIR]\n"
           "             open a recording in tapedeck studio, the desktop debugger\n"
+          "  gdb [TRACE_DIR] [-- GDB_ARGS]\n"
+          "             debug a recording in gdb, forwards and backwards\n"
+          "  serve [-p PORT] [TRACE_DIR]\n"
+          "             gdb remote protocol server, for gdb or VS Code to connect to\n"
           "  bench [-n RUNS] [--] PROGRAM [ARGS...]\n"
           "             measure recording overhead against a native run\n"
           "  envcheck   check this machine: ptrace, rdtsc trapping, branch counter\n"
@@ -142,6 +146,8 @@ int main(int argc, char** argv) {
   if (cmd == "replay") return td::cmd_replay(sub_argc, sub_argv);
   if (cmd == "dump") return td::cmd_dump(sub_argc, sub_argv);
   if (cmd == "bench") return td::cmd_bench(sub_argc, sub_argv);
+  if (cmd == "serve") return td::cmd_serve(sub_argc, sub_argv);
+  if (cmd == "gdb") return td::cmd_gdb(sub_argc, sub_argv);
   if (cmd == "envcheck") return td::cmd_envcheck();
   if (cmd == "studio") {
     // tapedeck-studio lives next to tapedeck (installed) or in studio/ (build tree).

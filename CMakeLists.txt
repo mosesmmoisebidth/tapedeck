@@ -22,6 +22,8 @@ add_library(tapedeck_core STATIC
   src/dump.cpp
   src/envcheck.cpp
   src/format.cpp
+  src/gdb_cmds.cpp
+  src/gdbserver.cpp
   src/launch.cpp
   src/perf_ticks.cpp
   src/recorder.cpp

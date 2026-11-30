@@ -164,6 +164,28 @@ if grep -q "fast mode" "$T/env.txt" && [ -x "$P/td_session_test" ]; then
   fi
 fi
 
+# 13. gdb drives a recording through the gdb remote protocol, both directions.
+if grep -q "fast mode" "$T/env.txt" && command -v gdb > /dev/null; then
+  timeout 120 "$TD" gdb "$T/r-watch" -- -batch -nx \
+    -ex 'break apply' -ex 'continue' -ex 'print balance' -ex 'continue' -ex 'print balance' \
+    -ex 'reverse-continue' -ex 'print balance' -ex 'delete' -ex 'watch balance' -ex 'continue' \
+    -ex 'continue' -ex 'reverse-continue' -ex 'bt' -ex 'delete' -ex 'continue' -ex 'kill' > "$T/gdb.txt" 2>&1
+  if grep -q '^\$1 = 1000' "$T/gdb.txt" && grep -q '^\$2 = 1001' "$T/gdb.txt" && grep -q '^\$3 = 1000' "$T/gdb.txt" &&
+     grep -q 'Old value = 1003' "$T/gdb.txt" && grep -q 'in main () at .*watch.c:14' "$T/gdb.txt" &&
+     grep -q 'No more reverse-execution history' "$T/gdb.txt" && [ "$(grep -c '^final 1084' "$T/gdb.txt")" -eq 1 ]; then
+    ok "gdb: breakpoints, watchpoints and reverse-continue through tapedeck gdb"
+  else
+    bad "gdb session"; cat "$T/gdb.txt"
+  fi
+  "$TD" record -q -o "$T/r-crash" -- "$P/crash" > /dev/null 2>&1
+  timeout 60 "$TD" gdb "$T/r-crash" -- -batch -nx -ex 'continue' -ex 'print o' -ex 'kill' > "$T/gdbc.txt" 2>&1
+  if grep -q 'Program received signal SIGSEGV' "$T/gdbc.txt" && grep -q 'struct order \*) 0x0' "$T/gdbc.txt"; then
+    ok "gdb: a recorded crash stops at the fault with the null pointer visible"
+  else
+    bad "gdb crash session"; cat "$T/gdbc.txt"
+  fi
+fi
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

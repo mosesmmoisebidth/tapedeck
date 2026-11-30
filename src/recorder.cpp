@@ -115,8 +115,13 @@ struct Thread {
   Event pending;                // the system call waiting for its exit stop
   bool exec_stashed = false;    // an exec event to write right after the execve call
   Event exec_event;
-  bool start_stashed = false;   // a new-thread event to write right after the clone call
+  // A new thread or process is announced right after the call that made it,
+  // or before its own first event if it runs first (the parent of a vfork
+  // waits inside the call until the child has exec'd).
+  bool start_pending = false;   // this thread's start event is not written yet
   Event start_event;
+  pid_t started_child = 0;      // a child whose start goes after this thread's pending call
+  uint64_t gadget_ret = 0;      // its preload's untraced syscall instruction (the address after it)
   TState state = TState::kRunnable;
   bool exit_pending = false;    // stopped at a syscall exit while off the CPU; event not written yet
   int signal_pending = 0;       // stopped at a signal-delivery stop while off the CPU
@@ -159,7 +164,15 @@ bool may_block(const Event& e) {
     case SYS_accept: case SYS_accept4: case SYS_connect:
     case SYS_pause: case SYS_rt_sigsuspend: case SYS_rt_sigtimedwait:
     case SYS_sched_yield: case SYS_flock: case SYS_msgrcv: case SYS_semop: case SYS_semtimedop:
+    // A write waits when a pipe or socket is full and its reader is another
+    // (stopped) thread or process; opening a FIFO waits for its other end.
+    case SYS_write: case SYS_writev: case SYS_sendto: case SYS_sendmsg: case SYS_sendmmsg:
+    case SYS_open: case SYS_openat: case SYS_msgsnd:
+    // vfork: the parent waits inside the call until the child execs or exits.
+    case SYS_vfork:
       return true;
+    case SYS_clone:
+      return (e.args[0] & CLONE_VFORK) != 0;
     case SYS_fcntl:
       return e.args[1] == F_SETLKW || e.args[1] == F_OFD_SETLKW;
     default:
@@ -210,6 +223,7 @@ class Recorder {
   void write(const Event& e);
   void on_syscall_stop(Thread& t);
   void finish_syscall(Thread& t);
+  void write_start(Thread& c);
   void flush_buffer(Thread& t);
   bool leave_preload(Thread& t);
   void maybe_patch(Thread& t, Event& e);
@@ -238,7 +252,6 @@ class Recorder {
   std::set<std::string> copied_files_;
   pid_t main_pid_ = -1;
   pid_t running_ = -1;          // the thread on the CPU, or -1
-  uint64_t gadget_ret_ = 0;     // the preload's untraced syscall instruction (the address after it)
   std::vector<std::pair<pid_t, int>> deferred_exits_;  // threads that ended while being stepped
   PatchState patch_;
   uint64_t stops_ = 0;  // ptrace stops seen by the main loop (for TAPEDECK_DEBUG_PRELOAD)
@@ -349,7 +362,7 @@ void Recorder::on_syscall_stop(Thread& t) {
     // A thread resumed to stop at every call (not yet running freely) shows
     // both an entry stop and a seccomp stop for the same call: keep the first.
     if (info.op == kSyscallInfoSeccomp && (t.in_syscall || !t.seccomp_mode)) return;
-    if (gadget_ret_ && info.instruction_pointer == gadget_ret_) {
+    if (t.gadget_ret && info.instruction_pointer == t.gadget_ret) {
       // A buffered call that stopped anyway (a filter left over from before
       // an exec): the preload records it, so we let it pass.
       t.record_pending = false;
@@ -371,7 +384,7 @@ void Recorder::on_syscall_stop(Thread& t) {
       // here on only traced calls stop the thread (and threads it starts).
       // It also says where stubs for patched libc sites may go.
       t.buf_addr = e.args[0];
-      gadget_ret_ = e.args[1];
+      t.gadget_ret = e.args[1];
       t.seccomp_mode = true;
       if (t.main_process && !patch_.stub_area && e.args[2] && e.args[4]) {
         patch_.stub_area = e.args[2];
@@ -449,10 +462,17 @@ void Recorder::finish_syscall(Thread& t) {
     write(t.exec_event);
     t.exec_stashed = false;
   }
-  if (t.start_stashed) {
-    write(t.start_event);
-    t.start_stashed = false;
+  if (t.started_child) {
+    auto it = threads_.find(t.started_child);
+    if (it != threads_.end()) write_start(*it->second);
+    t.started_child = 0;
   }
+}
+
+void Recorder::write_start(Thread& c) {
+  if (!c.start_pending) return;
+  write(c.start_event);
+  c.start_pending = false;
 }
 
 // Copies the calls the preload recorded in this thread into the trace, in
@@ -477,7 +497,7 @@ void Recorder::flush_buffer(Thread& t) {
       e.kind = EventKind::kSyscall;
       e.tid = static_cast<uint32_t>(t.tid);
       e.ticks = kNoTicks;
-      e.rip = gadget_ret_;
+      e.rip = t.gadget_ret;
       e.buffered = true;
       int64_t v = 0;
       bool ok = get(&v, 8);
@@ -829,6 +849,7 @@ void Recorder::switch_away(Thread& t, uint8_t reason) {
 }
 
 void Recorder::schedule(Thread& t) {
+  write_start(t);  // a child that runs before its parent's call returned (vfork)
   if (t.exit_pending) {
     t.exit_pending = false;
     finish_syscall(t);
@@ -856,7 +877,7 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       // A new program: its preload (if any) announces a new buffer. A filter
       // from before stays on, so the thread still runs freely between stops.
       t.buf_addr = 0;
-      gadget_ret_ = 0;
+      t.gadget_ret = 0;
       if (t.main_process) patch_ = PatchState{};
       Event e;
       e.kind = EventKind::kExec;
@@ -896,6 +917,7 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       // The filter is inherited. A new thread announces a buffer of its own;
       // a child process has a copy of its parent's, at the same address.
       c.seccomp_mode = t.seccomp_mode;
+      c.gadget_ret = t.gadget_ret;
       if (event != PTRACE_EVENT_CLONE) c.buf_addr = t.buf_addr;
       c.main_process = event == PTRACE_EVENT_CLONE && t.main_process;
       Event e;
@@ -904,12 +926,14 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       e.parent_tid = static_cast<uint32_t>(t.tid);
       e.new_process = event != PTRACE_EVENT_CLONE;
       e.ticks = t.ticks.read();
-      // Written right after the clone call itself, which is written at its exit.
+      // Written right after the clone call itself (at its exit), or before
+      // the child's own first event if the child runs first (vfork).
+      c.start_event = e;
+      c.start_pending = true;
       if (t.in_syscall) {
-        t.start_event = e;
-        t.start_stashed = true;
+        t.started_child = c.tid;
       } else {
-        write(e);
+        write_start(c);
       }
       break;
     }
@@ -990,6 +1014,7 @@ void Recorder::on_exit(pid_t tid, int status) {
   auto it = threads_.find(tid);
   if (it != threads_.end()) {
     Thread& t = *it->second;
+    write_start(t);
     if (t.in_syscall && t.record_pending) {
       t.pending.returned = false;  // died inside the call
       write(t.pending);
@@ -1174,6 +1199,12 @@ RecordResult Recorder::run() {
     Thread& t = thread(tid);
     int sig = WSTOPSIG(st);
     int event = (st >> 16) & 0xffff;
+    static const bool debug_sched = env_flag("TAPEDECK_DEBUG_SCHED");
+    if (debug_sched) {
+      fprintf(stderr, "sched: stop tid %d sig %d event %d state %d in_syscall %d nr %llu | running %d runq %zu\n",
+              tid, sig, event, static_cast<int>(t.state), t.in_syscall ? 1 : 0,
+              static_cast<unsigned long long>(t.pending.nr), running_, runq_.size());
+    }
 
     if (sig == SIGSTOP && !t.seen_first_stop) {  // a new thread, created stopped
       t.seen_first_stop = true;
@@ -1191,6 +1222,12 @@ RecordResult Recorder::run() {
         on_syscall_stop(t);
       } else if (sig == SIGTRAP && event != 0) {
         on_ptrace_event(t, event);
+        if (t.state == TState::kInSyscall) {
+          // An event inside a call it is still in (a vfork parent learning of
+          // its child, say): straight back into the call.
+          resume(t, 0);
+          continue;
+        }
       } else if (sig != kTicksInterruptSignal) {
         t.signal_pending = sig;
       }
@@ -1201,7 +1238,10 @@ RecordResult Recorder::run() {
     int deliver = 0;
     if (sig == kSyscallStopSig || (sig == SIGTRAP && event == PTRACE_EVENT_SECCOMP)) {
       on_syscall_stop(t);
-      if (t.in_syscall && t.record_pending && multi_threaded() && may_block(t.pending)) {
+      // A vfork hands over even with one thread: the child it makes must run
+      // while the parent waits inside the call.
+      bool vfork = t.pending.nr == SYS_vfork || (t.pending.nr == SYS_clone && (t.pending.args[0] & CLONE_VFORK));
+      if (t.in_syscall && t.record_pending && (multi_threaded() || vfork) && may_block(t.pending)) {
         switch_away(t, kSwitchBlocked);
         t.state = TState::kInSyscall;
         resume(t, 0);  // into the system call; it may sleep there while others run

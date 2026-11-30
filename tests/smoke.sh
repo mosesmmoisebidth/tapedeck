@@ -87,6 +87,17 @@ else
   bad "two recordings differ"; head -20 "$T/loop.diff"
 fi
 
+# 6b. Child processes record without hanging: fork with a pipe back, then
+# posix_spawn, whose clone(CLONE_VFORK) keeps the parent waiting inside the
+# call until the child has exec'd.
+out=$(timeout 60 "$TD" record -q -o "$T/r-spawn" -- "$P/spawn" 2> /dev/null); rc=$?
+if [ "$rc" -eq 0 ] && echo "$out" | grep -q 'read 20 bytes: hello from the child; child exited with 3' &&
+   echo "$out" | grep -q 'spawned child says hi'; then
+  ok "child processes (fork, pipe, posix_spawn) record without hanging"
+else
+  bad "recording child processes: exit $rc, output '$out'"
+fi
+
 # 7. A program that does not exist fails cleanly.
 "$TD" record -- /nonexistent/program > /dev/null 2>&1; rc=$?
 [ "$rc" -eq 127 ] && ok "missing program exits with 127" || bad "missing program exited with $rc"

@@ -92,6 +92,14 @@ uses; it has not been tested in VS Code yet.)
   "MIMode": "gdb", "miDebuggerServerAddress": "localhost:5555" }
 ```
 
+**Timeline.** `tapedeck export` writes the recording as Trace Event JSON for the
+[Perfetto UI](https://ui.perfetto.dev) (Open trace file; it parses the file in the browser) or
+`chrome://tracing`: one lane per thread, a marker for every system call, signal, clock read
+and thread switch with its full details, and a bar for each stretch a thread held the CPU. The
+time axis is the program's own progress in conditional branches (1 ns on the axis = 1 branch):
+each thread counts its own branches, and since tapedeck runs one thread at a time, adding up
+the increments in execution order gives one clock for the whole program.
+
 ## The demo
 
 ```
@@ -134,6 +142,7 @@ cmake -S . -B build && cmake --build build -j
 ./build/tapedeck record -- date    # record
 ./build/tapedeck replay            # replay the latest recording
 ./build/tapedeck dump              # every event in the trace
+./build/tapedeck export            # a timeline for ui.perfetto.dev
 ./build/tapedeck studio            # open it in the desktop debugger
 ./build/tapedeck gdb               # or in gdb, with reverse execution
 ```

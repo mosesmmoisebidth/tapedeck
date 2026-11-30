@@ -242,6 +242,30 @@ if grep -q "fast mode" "$T/env.txt" && command -v gdb > /dev/null; then
   fi
 fi
 
+# 14. Timeline export (Trace Event JSON for ui.perfetto.dev): valid JSON, one
+# lane per thread, markers in execution order.
+if command -v python3 > /dev/null; then
+  trace="$T/r-hello"
+  want=1
+  if [ -d "$T/r-pingpong" ]; then trace="$T/r-pingpong"; want=4; fi
+  if "$TD" export "$trace" -o "$T/timeline.json" > /dev/null 2>&1 &&
+     python3 - "$T/timeline.json" "$want" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+ev = d["traceEvents"]
+lanes = sum(1 for e in ev if e.get("name") == "thread_name")
+ts = [e["ts"] for e in ev if e["ph"] == "i"]
+ok = lanes == int(sys.argv[2]) and ts and all(a < b for a, b in zip(ts, ts[1:])) and \
+     any(e["name"] == "exit_group" for e in ev)
+sys.exit(0 if ok else 1)
+EOF
+  then
+    ok "export: a timeline for ui.perfetto.dev with one lane per thread ($want)"
+  else
+    bad "export: timeline JSON"
+  fi
+fi
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

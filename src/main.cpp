@@ -25,6 +25,8 @@ void usage(FILE* f) {
           "             run the recording again, exactly (default: the latest recording)\n"
           "  dump [--summary] [TRACE_DIR]\n"
           "             print a trace (default: the latest recording)\n"
+          "  export [-o FILE] [TRACE_DIR]\n"
+          "             write a timeline of the recording for ui.perfetto.dev or chrome://tracing\n"
           "  studio [TRACE_DIR]\n"
           "             open a recording in tapedeck studio, the desktop debugger\n"
           "  gdb [TRACE_DIR] [-- GDB_ARGS]\n"
@@ -154,6 +156,7 @@ int main(int argc, char** argv) {
   if (cmd == "record") return td::cmd_record(sub_argc, sub_argv);
   if (cmd == "replay") return td::cmd_replay(sub_argc, sub_argv);
   if (cmd == "dump") return td::cmd_dump(sub_argc, sub_argv);
+  if (cmd == "export") return td::cmd_export(sub_argc, sub_argv);
   if (cmd == "bench") return td::cmd_bench(sub_argc, sub_argv);
   if (cmd == "serve") return td::cmd_serve(sub_argc, sub_argv);
   if (cmd == "gdb") return td::cmd_gdb(sub_argc, sub_argv);

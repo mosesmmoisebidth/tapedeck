@@ -53,7 +53,7 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 
 ## Phases
 
-Done: Phases 0 to 5, Phase 7, the first part of Phase 8 and tapedeck studio. Open items: child
+Done: Phases 0 to 7, the first part of Phase 8 and tapedeck studio. Open items: child
 processes (fork), checkpoints inside multithreaded stretches (today going back there replays
 from the last single-threaded checkpoint), a thread exiting with pthread_exit while it is the
 process's first thread, buffering calls glibc makes internally (patching its syscall
@@ -110,6 +110,15 @@ GDB remote protocol server: target description, registers, memory, breakpoints, 
 
 ### Phase 6: timeline (release v0.2.0)
 Perfetto export and recording statistics.
+
+**Done.** `tapedeck export [-o FILE] [TRACE_DIR]` writes Trace Event JSON (Perfetto UI,
+chrome://tracing): a lane per thread, an instant marker per event (category: system call, in
+process system call, signal, clock read, thread, process; arguments: event number, the full
+formatted event, the thread's branch count) and an "running" bar per stretch on the CPU. Time
+axis: a program-wide branch clock, built by adding each thread's branch increments in
+execution order (valid because threads run one at a time); event numbers without a counter.
+Recording statistics are in `tapedeck dump --summary` and the meta file (including how many
+calls were recorded in process).
 
 ### Phase 7: threads (release v0.3.0)
 Run all threads on one core, record each thread switch at a tick count, replay the same

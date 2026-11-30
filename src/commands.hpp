@@ -8,6 +8,7 @@ int cmd_envcheck();
 int cmd_record(int argc, char** argv);
 int cmd_replay(int argc, char** argv);
 int cmd_dump(int argc, char** argv);
+int cmd_export(int argc, char** argv);
 int cmd_bench(int argc, char** argv);
 int cmd_serve(int argc, char** argv);
 int cmd_gdb(int argc, char** argv);

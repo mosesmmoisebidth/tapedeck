@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(tapedeck
-  VERSION 0.4.0
+  VERSION 0.5.0
   DESCRIPTION "Time-travel debugger for x86-64 Linux"
   LANGUAGES C CXX ASM)
 

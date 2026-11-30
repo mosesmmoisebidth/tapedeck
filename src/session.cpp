@@ -50,9 +50,19 @@ namespace td {
 namespace {
 
 constexpr size_t kNoEvent = SIZE_MAX;
-// How far before a target the counter interrupt is set. The interrupt can
-// land a little late ("skid"); the rest of the way uses a breakpoint.
-constexpr uint64_t kSkidMargin = 250;
+// How far before a target the counter interrupt is set. The interrupt lands
+// a little late ("skid": a steady +20 branches on an i7-1165G7 under WSL2);
+// the rest of the way uses a breakpoint or single steps, so a smaller margin
+// is faster. TAPEDECK_SKID_MARGIN overrides it for machines that skid more.
+uint64_t skid_margin() {
+  static const uint64_t m = [] {
+    const char* e = getenv("TAPEDECK_SKID_MARGIN");
+    long v = e ? atol(e) : 0;
+    return v > 0 ? static_cast<uint64_t>(v) : 100ull;
+  }();
+  return m;
+}
+#define kSkidMargin skid_margin()
 constexpr size_t kMaxCheckpoints = 128;
 
 enum class StopKind { kNone, kSyscallEntry, kSyscallExit, kSignal, kEvent };
@@ -536,22 +546,34 @@ struct ReplaySession::Impl {
 
   // ------------------------------------------------------ exact positioning
 
-  // Executes exactly one instruction of plain code (no system call).
-  bool raw_step() {
+  // Executes exactly one instruction of plain code (no system call). With
+  // `watch` set, the watchpoints stay armed for it, and `*watch_addr` gets
+  // the address of any watched location the instruction wrote (else 0).
+  bool raw_step(bool watch = false, uint64_t* watch_addr = nullptr) {
+    if (watch_addr) *watch_addr = 0;
     user_regs_struct r{};
     unsigned char insn[2] = {};
     if (get_regs(pid, &r) && mem.read(r.rip, insn, 2) && is_syscall_insn(insn)) {
       diverge("the program is about to make a system call where the recording has none");
       return false;
     }
+    if (watch) arm_watches();
     if (!resume_raw(PTRACE_SINGLESTEP, 0)) return false;
     int s = 0;
     if (!wait_stop(&s)) return false;
+    if (watch) disarm_watches();
     if (WSTOPSIG(s) != SIGTRAP) {
       diverge(describe_stop(s) + " while stepping");
       return false;
     }
-    if (!watches.empty()) set_debugreg(pid, 6, 0);
+    if (!watches.empty()) {
+      uint64_t dr6 = get_debugreg(pid, 6);
+      set_debugreg(pid, 6, 0);
+      if (watch && watch_addr && (dr6 & 0xf)) {
+        size_t i = static_cast<size_t>(__builtin_ctzll(dr6 & 0xf));
+        if (i < watches.size()) *watch_addr = watches[i].first;
+      }
+    }
     mark_trap_stop();
     return true;
   }
@@ -581,15 +603,32 @@ struct ReplaySession::Impl {
       }
       uint64_t now = ticks();
       if (now > T) {
-        diverge(strprintf("ran past the target moment: %llu branches, the target is at %llu",
-                          static_cast<unsigned long long>(now), static_cast<unsigned long long>(T)));
+        diverge(strprintf("ran past the target moment: %llu branches, the target is at %llu (if this machine's "
+                          "counter interrupt lands late, raise TAPEDECK_SKID_MARGIN above %llu)",
+                          static_cast<unsigned long long>(now), static_cast<unsigned long long>(T),
+                          static_cast<unsigned long long>(kSkidMargin)));
         return false;
       }
       if (now == T && regs_match(r, want)) return true;
       bool far = T - now > kSkidMargin;
       bool on_user_bp = mode != BpMode::kIgnore && bps.count(r.rip);
       if ((now == T && r.rip == want.rip) || (!far && r.rip == want.rip) || on_user_bp) {
-        if (!raw_step()) return false;  // step off the address before breaking on it
+        // Step off the address before breaking on it. The instruction may be
+        // a watched write: keep the watchpoints armed and count its hit.
+        uint64_t waddr = 0;
+        if (!raw_step(mode != BpMode::kIgnore, &waddr)) return false;
+        if (waddr) {
+          Moment m = moment();
+          // A write that completes exactly at the target still counts: going
+          // backwards from just after a write, the first stop is before it.
+          if (mode == BpMode::kCollect && hits) hits->push_back({m, Stop::kWatchpoint, waddr});
+          if (m.ticks == T && regs_match(m.regs, want)) return true;  // the target itself
+          if (mode == BpMode::kStop) {
+            if (interrupted) *interrupted = true;
+            if (bp_stop) *bp_stop = Stop{Stop::kWatchpoint, waddr, 0, "", 0};
+            return true;
+          }
+        }
         continue;
       }
       TicksInterrupt irq;
@@ -610,14 +649,24 @@ struct ReplaySession::Impl {
       if (!alive) return false;
       if (far && WSTOPSIG(s) == kTicksInterruptSignal) {
         mark_trap_stop();
+        if (getenv("TAPEDECK_DEBUG_SKID")) {
+          fprintf(stderr, "skid: asked for %llu, landed at %llu (%+lld)\n",
+                  static_cast<unsigned long long>(T - kSkidMargin), static_cast<unsigned long long>(ticks()),
+                  static_cast<long long>(ticks()) - static_cast<long long>(T - kSkidMargin));
+        }
         continue;
       }
       Stop hit;
       if (user_trap(s, was, bps, &hit)) {
         if (hit.kind == Stop::kStep) continue;  // our own target breakpoint
         Moment m = moment();
-        if (m.ticks == T && regs_match(m.regs, want)) return true;  // the target itself
-        if (mode == BpMode::kCollect && hits) hits->push_back({m, hit.kind, hit.addr});
+        bool at_target = m.ticks == T && regs_match(m.regs, want);
+        // Breakpoint hits count only strictly before the target; a write that
+        // completes exactly at it counts too (see above).
+        if (mode == BpMode::kCollect && hits && (!at_target || hit.kind == Stop::kWatchpoint)) {
+          hits->push_back({m, hit.kind, hit.addr});
+        }
+        if (at_target) return true;
         if (mode == BpMode::kStop) {
           if (interrupted) *interrupted = true;
           if (bp_stop) *bp_stop = hit;
@@ -1150,7 +1199,15 @@ struct ReplaySession::Impl {
         diverge("went past the target moment");
         return false;
       }
-      if (!m.at_end && !m.at_event && st.pos == m.event && handled) {
+      if (!handled) {
+        // An event stop that is not the target (a clock read, a signal, a
+        // system call entry): replay it, then look again before running on,
+        // because the target may lie in the code right after it.
+        handle();
+        continue;
+      }
+      if (!m.at_end && !m.at_event && st.pos == m.event && st.pending == kNoEvent &&
+          stop != StopKind::kSyscallEntry && stop != StopKind::kEvent) {
         if (deliver != 0) {  // a signal about to enter its handler: the target lies beyond
           if (!step_once_into_handler()) return false;
           continue;
@@ -1160,6 +1217,7 @@ struct ReplaySession::Impl {
       if (mode != BpMode::kIgnore && handled && bps.count(cur.regs.rip)) {
         Stop s = step_unit();  // step off a breakpoint we are sitting on
         if (s.kind == Stop::kDiverged) return false;
+        if (s.kind == Stop::kWatchpoint && hits) hits->push_back({moment(), Stop::kWatchpoint, s.addr});
         continue;
       }
       Stop bp;
@@ -1186,7 +1244,7 @@ struct ReplaySession::Impl {
       Stop hit;
       if (mode != BpMode::kIgnore && user_trap(s, was, bps, &hit)) {
         Moment hm = moment();
-        if (!same_moment(hm, m) && hits) hits->push_back({hm, hit.kind, hit.addr});
+        if (hits && (!same_moment(hm, m) || hit.kind == Stop::kWatchpoint)) hits->push_back({hm, hit.kind, hit.addr});
         continue;
       }
       note_stop(s);
@@ -1378,7 +1436,20 @@ struct ReplaySession::Impl {
         Hit h = hits.back();
         Stop s = seek(h.moment);
         if (s.kind == Stop::kDiverged) return s;
-        return {h.kind, h.addr, 0, ""};
+        Stop out{h.kind, h.addr, 0, "", 0};
+        if (h.kind == Stop::kWatchpoint) {
+          // The hit is reported after the writing instruction. Going
+          // backwards, stop before it instead: on the instruction that writes,
+          // with the old value still in memory.
+          int len = 8;
+          for (const auto& w : watches) {
+            if (w.first == h.addr) len = w.second;
+          }
+          mem.read(h.addr, &out.new_value, static_cast<size_t>(len));
+          Stop back = reverse_step();
+          if (back.kind == Stop::kDiverged) return back;
+        }
+        return out;
       }
       if (ci == 0) return restart();
       target = checkpoints[static_cast<size_t>(ci)].moment;
@@ -1395,7 +1466,24 @@ struct ReplaySession::Impl {
     Freeze freeze(cp_frozen);
     if (!restore(static_cast<size_t>(ci))) return finish();
 
-    // Replay whole events up to the stretch that holds the target.
+    // Fast part: replay whole events, at full speed, up to the stop of the
+    // event just before the target's stretch of code. The moment before the
+    // target cannot be earlier than that stop. (An asynchronous signal has no
+    // stop of its own to wait at, so in that case we step all the way.)
+    if (!target.at_end && target.event >= 1) {
+      size_t k = target.event - 1;
+      const Event& ek = ev[k];
+      bool async_k = ek.kind == EventKind::kSignal && !natural[k];
+      if (!async_k && ek.kind != EventKind::kExec && st.pos <= k) {
+        while (!(st.pos == k && !handled && consumes_event())) {
+          if (diverged || exited || st.pos > k) return finish();
+          if (!step_stop(BpMode::kIgnore, nullptr)) return finish();
+        }
+      }
+    }
+
+    // Then one step at a time (skipping ahead with the counter when far),
+    // remembering the moment before each step, until we reach the target.
     Moment prev = moment();
     for (int guard = 0; guard < 100000000; ++guard) {
       if (diverged) return finish();
@@ -1414,7 +1502,7 @@ struct ReplaySession::Impl {
       }
       // Far from the target in its own stretch: skip ahead at full speed.
       if (!target.at_end && st.pos == target.event && handled && deliver == 0 &&
-          st.inject_pending == 0 && cur.ticks + 2 * kSkidMargin < target.ticks) {
+          st.inject_pending == 0 && cur.ticks + kSkidMargin + kSkidMargin / 2 < target.ticks) {
         bool async_due = false;
         if (const Event* e = peek(); e && e->kind == EventKind::kSignal && !natural[st.pos]) async_due = true;
         if (!async_due) {

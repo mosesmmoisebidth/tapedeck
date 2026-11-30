@@ -46,6 +46,7 @@ struct Command {
   uint64_t a = 0;
   int64_t b = 0;
   std::string label;  // for "who wrote" messages
+  int var_kind = -1;  // VarInfo::Kind of the variable, for showing its value
 };
 
 struct VarValue {
@@ -63,7 +64,7 @@ struct Snapshot {
   std::string busy_what;
   std::string status;  // what the last operation did
   bool status_is_error = false;
-  uint64_t wrote_at = 0;  // after "who wrote it?": pc right after the writing instruction
+  uint64_t wrote_at = 0;  // after "who wrote it?": address of the writing instruction
   td::Moment moment;
   bool at_end = false;
   bool diverged = false;

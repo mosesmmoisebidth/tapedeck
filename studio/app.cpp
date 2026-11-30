@@ -600,6 +600,12 @@ void App::source_window() {
   }
   if (f->loc.file != src_file_) load_source(f->loc.file);
   int cur_line = f->loc.line;
+  // After "who wrote it?", tag the line of the instruction that does the write.
+  int wrote_line = 0;
+  if (snap_.wrote_at && snap_.selected_frame == 0) {
+    SourceLoc wl;
+    if (eng_.debug().lookup(snap_.wrote_at, &wl) && wl.file == f->loc.file) wrote_line = wl.line;
+  }
   ImGui::PushFont(fonts_.bold, 0.0f);
   ImGui::TextUnformatted(base_name(f->loc.file).c_str());
   ImGui::PopFont();
@@ -629,6 +635,9 @@ void App::source_window() {
         dl->AddRectFilled(ImVec2(p.x, p.y), ImVec2(p.x + 3, p.y + lh), cur_col);
         if (scroll_source_) ImGui::SetScrollHereY(0.4f);
       }
+      if (ln == wrote_line && wrote_line != cur_line) {
+        dl->AddRect(ImVec2(p.x + 1, p.y), ImVec2(p.x + row_w - 1, p.y + lh), pal::kAmber, 3, 0, 1.5f);
+      }
       ImGui::PushID(i);
       ImGui::InvisibleButton("##g", ImVec2(gutter, lh));
       if (addr && ImGui::IsItemHovered()) {
@@ -647,6 +656,11 @@ void App::source_window() {
         const char* s = text.c_str() + t.start;
         dl->AddText(ImVec2(tx, p.y + 1), t.col, s, s + t.len);
         tx += ImGui::CalcTextSize(s, s + t.len).x;
+      }
+      if (ln == wrote_line) {
+        const char* tag = "    <- this line writes it";
+        dl->AddText(ImVec2(tx, p.y + 1), pal::kAmber, tag);
+        tx += ImGui::CalcTextSize(tag).x;
       }
       ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + lh));
       ImGui::Dummy(ImVec2(tx - p.x + 20, 0));
@@ -692,7 +706,7 @@ void App::disasm_window() {
       float row_w = std::max(ImGui::GetContentRegionAvail().x, ImGui::GetWindowWidth());
       bool is_pc = in.addr == pc;
       bool has_bp = snap_.breakpoints.count(in.addr) != 0;
-      bool wrote = snap_.wrote_at && in.addr + in.len == snap_.wrote_at;
+      bool wrote = snap_.wrote_at && in.addr == snap_.wrote_at;
       if (is_pc) {
         dl->AddRectFilled(p, ImVec2(p.x + row_w, p.y + lh), pal::kAmberSoft);
         if (scroll_disasm_) ImGui::SetScrollHereY(0.4f);
@@ -728,7 +742,7 @@ void App::disasm_window() {
         }
       }
       if (wrote) {
-        const char* tag = "  this instruction wrote it";
+        const char* tag = "  <- this instruction writes it";
         dl->AddText(ImVec2(x, p.y + 1), pal::kAmber, tag);
         x += ImGui::CalcTextSize(tag).x;
       }
@@ -828,7 +842,9 @@ void App::variables_window() {
       ImGui::BeginDisabled(!watchable || snap_.busy || !snap_.can_reverse);
       ImGui::PushStyleColor(ImGuiCol_Button, pal::v4(IM_COL32(245, 165, 36, 40)));
       ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal::v4(IM_COL32(245, 165, 36, 80)));
-      if (ImGui::SmallButton("who wrote it?")) post(Cmd::kWhoWrote, v.addr, sz, v.info.name);
+      if (ImGui::SmallButton("who wrote it?")) {
+        eng_.post({Cmd::kWhoWrote, v.addr, sz, v.info.name, static_cast<int>(v.info.kind)});
+      }
       ImGui::PopStyleColor(2);
       ImGui::EndDisabled();
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -971,6 +987,7 @@ void App::step_script() {
           cmd.a = v.addr;
           cmd.b = v.info.size;
           cmd.label = v.info.name;
+          cmd.var_kind = static_cast<int>(v.info.kind);
         }
       }
     }
@@ -979,6 +996,7 @@ void App::step_script() {
         cmd.a = v.addr;
         cmd.b = v.size;
         cmd.label = v.name;
+        cmd.var_kind = static_cast<int>(v.kind);
       }
     }
     if (!cmd.a) return;

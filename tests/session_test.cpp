@@ -97,14 +97,24 @@ int main(int argc, char** argv) {
     backward.push_back(v);
     backward_moments.push_back(s.moment());
   }
-  std::vector<long> expected(forward.rbegin(), forward.rend());
-  check(backward == expected, "backwards: the same 20 values in reverse order");
-  bool moments_ok = backward_moments.size() == forward_moments.size();
-  for (size_t i = 0; moments_ok && i < backward_moments.size(); ++i) {
-    moments_ok = same(backward_moments[i], forward_moments[forward_moments.size() - 1 - i]);
+  // Going backwards stops just before each write (gdb's convention), so the
+  // value there is the one before it: 1000, then each forward value in turn.
+  size_t nw = forward.size();
+  bool values_ok = backward.size() == nw;
+  for (size_t i = 0; values_ok && i < nw; ++i) {
+    long before_write = (i + 1 < nw) ? forward[nw - 2 - i] : 1000;
+    values_ok = backward[i] == before_write;
   }
-  check(moments_ok, "backwards: each stop is the exact same moment (branch count and registers)");
+  check(values_ok, "backwards: 20 stops, each just before a write, holding the value before it");
   check(same(s.moment(), start), "backwards: ends at the start of the recording");
+  bool moments_ok = backward_moments.size() == nw;
+  for (size_t i = 0; moments_ok && i < nw; ++i) {
+    s.seek(backward_moments[i]);
+    s.step();  // execute the write
+    moments_ok = same(s.moment(), forward_moments[nw - 1 - i]);
+  }
+  check(moments_ok, "backwards: one step from each stop is the exact forward moment (branch count and registers)");
+  s.restart();
   s.set_watchpoint(balance, 8, false);
 
   // 3. Breakpoints both ways.

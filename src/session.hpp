@@ -49,6 +49,9 @@ struct Stop {
   uint64_t addr = 0;
   int signo = 0;
   std::string message;
+  // A watchpoint hit going backwards stops just before the write, like gdb
+  // expects: memory still holds the old value, and this is the new one.
+  uint64_t new_value = 0;
 };
 
 struct SessionOptions {

@@ -403,12 +403,16 @@ void Engine::execute(const Command& c) {
         if (debug_.lookup(r.rip, &loc)) {
           where += td::strprintf(" (%s:%d)", loc.file.substr(loc.file.find_last_of('/') + 1).c_str(), loc.line);
         }
-        int64_t value = 0;
-        int n = static_cast<int>(c.b);
-        s.read_memory(c.a, &value, static_cast<size_t>(n));
-        if (n < 8) value = (value << (64 - 8 * n)) >> (64 - 8 * n);  // sign-extend
-        status_ = td::strprintf("%s was last written here (it became %lld), in ", c.label.c_str(),
-                                static_cast<long long>(value)) + where;
+        // We stop on the writing instruction: memory still holds the old value.
+        uint8_t before[8] = {}, after[8] = {};
+        size_t n = static_cast<size_t>(std::clamp<int64_t>(c.b, 1, 8));
+        s.read_memory(c.a, before, n);
+        memcpy(after, &st.new_value, n);
+        VarInfo vi;
+        vi.kind = c.var_kind >= 0 ? static_cast<VarInfo::Kind>(c.var_kind) : VarInfo::kSigned;
+        vi.size = static_cast<int>(n);
+        status_ = c.label + " is last written here: this instruction changes it from " + format_value(vi, before, n) +
+                  " to " + format_value(vi, after, n) + ", in " + where;
         status_error_ = false;
         selected_frame_ = 0;
         moved = false;  // keep the message

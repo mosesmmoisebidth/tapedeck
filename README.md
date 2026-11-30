@@ -7,11 +7,13 @@ assembly. It records everything a program receives from the outside world, repla
 instruction for instruction, and lets you run it backwards: put a watchpoint on a variable,
 press "run backwards", and land on the instruction that last wrote it.
 
-![tapedeck studio after "who wrote it?": stopped on the instruction that last wrote balance](docs/images/studio-who-wrote-it.png)
+![tapedeck studio, three "who wrote it?" clicks back from a crash, on the line that wrote the bad value](docs/images/demo-market-maker.png)
 
-*tapedeck studio, after clicking "who wrote it?" on `balance` at the end of the recording. It
-ran backwards and stopped on the `mov` that last wrote the variable, in `apply()`, called from
-`main()` line 14.*
+*A toy market maker ([examples/strategy](examples/strategy)) aborted on a risk check: "order
+price 90.77 is far from the market". From the crash, three clicks on "who wrote it?" ran the
+recording backwards: `order_price` was written by `quote_order()` from `fair`, `fair` was
+written by `on_quote()` from `last_ask`, and `last_ask` was written here, as `0`, from a
+damaged line of market data (`ask = 0` in the locals). Each step took a few milliseconds.*
 
 > **Status:** recording, exact replay, exact signal delivery, reverse execution, the desktop
 > debugger and a gdb server work. Next: multithreaded programs, and speed. See the
@@ -84,6 +86,20 @@ uses; it has not been tested in VS Code yet.)
   "program": "${workspaceFolder}/build/tests/watch", "cwd": "${workspaceFolder}",
   "MIMode": "gdb", "miDebuggerServerAddress": "localhost:5555" }
 ```
+
+## The demo
+
+```
+cmake -S . -B build && cmake --build build -j
+./build/tapedeck record -- ./build/examples/market_maker examples/strategy/tape.csv
+./build/tapedeck studio
+```
+
+The program stops with `RISK: order price 90.77 is far from the market (100.91)`. In the
+studio, press End, then use "who wrote it?" in the Globals tab on `order_price`, then on
+`fair`, then on `last_ask`. The last one lands on `last_ask = ask;` with `ask = 0`; the call
+stack shows the parser in `main()` that accepted a line with no ask price. See
+[examples/strategy/README.md](examples/strategy/README.md).
 
 ## Verified
 

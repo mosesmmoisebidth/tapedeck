@@ -28,6 +28,7 @@ add_library(tapedeck_core STATIC
   src/perf_ticks.cpp
   src/recorder.cpp
   src/replayer.cpp
+  src/script_cmd.cpp
   src/session.cpp
   src/syscall_model.cpp
   src/syscalls.cpp
@@ -54,6 +55,11 @@ foreach(prog hello rdtsc files loop random clock pid crash alarm watch)
 endforeach()
 # The time-travel test wants plain, unoptimised code with debug info.
 target_compile_options(td_test_watch PRIVATE -O0 -g)
+
+# The demo: a toy market maker with a bug (see examples/strategy).
+add_executable(market_maker examples/strategy/market_maker.c)
+target_compile_options(market_maker PRIVATE -O0 -g)
+set_target_properties(market_maker PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/examples)
 
 add_executable(td_session_test tests/session_test.cpp)
 target_link_libraries(td_session_test PRIVATE tapedeck_core)

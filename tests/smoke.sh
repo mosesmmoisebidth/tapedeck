@@ -164,6 +164,22 @@ if grep -q "fast mode" "$T/env.txt" && [ -x "$P/td_session_test" ]; then
   fi
 fi
 
+# 12b. The demo: walk back from the crash with a watchpoint. The target write
+# sits right after two clock reads, which once tripped up the engine.
+if grep -q "fast mode" "$T/env.txt" && [ -x "$B/examples/market_maker" ]; then
+  mm_src=$(cd "$(dirname "$0")/.." && pwd)/examples/strategy/tape.csv
+  "$TD" record -q -o "$T/r-mm" -- "$B/examples/market_maker" "$mm_src" > /dev/null 2>&1
+  op=$(nm "$B/examples/market_maker" | awk '$3 == "order_price" {print $1}')
+  OP=$(printf '%x' $((0x555555554000 + 0x$op)))
+  last=$(( $("$TD" dump "$T/r-mm" | awk '/^events/ {print $2}') - 1 ))
+  "$TD" script "$T/r-mm" "watch=$OP:8" "event=$last" rcont rcont > "$T/mm.txt" 2>&1
+  if [ "$(grep -c -- '-> watchpoint' "$T/mm.txt")" -eq 2 ] && ! grep -q DIVERGED "$T/mm.txt"; then
+    ok "demo: from the crash, two reverse-continues stop on the last two writes of order_price"
+  else
+    bad "demo reverse watchpoint"; cat "$T/mm.txt"
+  fi
+fi
+
 # 13. gdb drives a recording through the gdb remote protocol, both directions.
 if grep -q "fast mode" "$T/env.txt" && command -v gdb > /dev/null; then
   timeout 120 "$TD" gdb "$T/r-watch" -- -batch -nx \
@@ -171,7 +187,8 @@ if grep -q "fast mode" "$T/env.txt" && command -v gdb > /dev/null; then
     -ex 'reverse-continue' -ex 'print balance' -ex 'delete' -ex 'watch balance' -ex 'continue' \
     -ex 'continue' -ex 'reverse-continue' -ex 'bt' -ex 'delete' -ex 'continue' -ex 'kill' > "$T/gdb.txt" 2>&1
   if grep -q '^\$1 = 1000' "$T/gdb.txt" && grep -q '^\$2 = 1001' "$T/gdb.txt" && grep -q '^\$3 = 1000' "$T/gdb.txt" &&
-     grep -q 'Old value = 1003' "$T/gdb.txt" && grep -q 'in main () at .*watch.c:14' "$T/gdb.txt" &&
+     grep -A3 'Old value = 1003' "$T/gdb.txt" | grep -q 'apply (amount=2)' &&
+     grep -q 'in main () at .*watch.c:14' "$T/gdb.txt" &&
      grep -q 'No more reverse-execution history' "$T/gdb.txt" && [ "$(grep -c '^final 1084' "$T/gdb.txt")" -eq 1 ]; then
     ok "gdb: breakpoints, watchpoints and reverse-continue through tapedeck gdb"
   else

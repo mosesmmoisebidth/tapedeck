@@ -17,10 +17,14 @@ echo "testing the release build"
 bash "$src/tests/smoke.sh" "$build" | tail -1
 
 rm -rf "$out/$name"
-mkdir -p "$out/$name/bin" "$out/$name/licenses" "$out/$name/examples/strategy" "$out/$name/docs"
+mkdir -p "$out/$name/bin" "$out/$name/lib/tapedeck" "$out/$name/licenses" "$out/$name/examples/strategy" \
+         "$out/$name/docs"
 cp "$build/tapedeck" "$out/$name/bin/"
 [ -x "$build/studio/tapedeck-studio" ] && cp "$build/studio/tapedeck-studio" "$out/$name/bin/"
 strip "$out/$name/bin/"*
+# Loaded into recorded programs; tapedeck finds it at ../lib/tapedeck.
+cp "$build/libtapedeck_preload.so" "$out/$name/lib/tapedeck/"
+strip --strip-unneeded "$out/$name/lib/tapedeck/libtapedeck_preload.so"
 cp "$src/README.md" "$src/LICENSE" "$out/$name/"
 cp "$src/docs/PLAN.md" "$out/$name/docs/"
 cp "$src/examples/strategy/"{market_maker.c,tape.csv,README.md} "$out/$name/examples/strategy/"

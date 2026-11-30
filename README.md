@@ -15,9 +15,9 @@ recording backwards: `order_price` was written by `quote_order()` from `fair`, `
 written by `on_quote()` from `last_ask`, and `last_ask` was written here, as `0`, from a
 damaged line of market data (`ask = 0` in the locals). Each step took a few milliseconds.*
 
-> **Status:** recording, exact replay (including multithreaded programs), exact signal
-> delivery, reverse execution, the desktop debugger and a gdb server work. Next: speed. See
-> the [roadmap](docs/PLAN.md).
+> **Status:** recording (with common calls recorded inside the process), exact replay
+> (including multithreaded programs), exact signal delivery, reverse execution, the desktop
+> debugger and a gdb server work. Next: more speed. See the [roadmap](docs/PLAN.md).
 
 ## Why
 
@@ -148,15 +148,25 @@ step one instruction, Shift+F11 step back, F9 breakpoint, Home start, End end.
 
 ## Recording overhead
 
-i7-1165G7, WSL2, November 2026:
+i7-1165G7, WSL2, November 2026. "Every call stops" is `tapedeck record --no-buffer`:
 
-| program | native | recorded | overhead |
+| program | native | every call stops | tapedeck |
 |---|---|---|---|
-| compute loop (2M iterations) | 4.2 ms | 10.8 ms | 2.6x |
-| `ls -la /usr/bin` (7,948 system calls) | 14.2 ms | 1.06 s | 75x |
+| compute loop (2M iterations) | 4.5 ms | 2.7x | 3.3x |
+| `ls -la /usr/bin` (7,961 system calls) | 14.8 ms | 71x | **4.4x** |
+| `python3 -c pass` | 14.9 ms | 6.7x | **4.5x** |
+| `find /usr/include -name '*.h'` (44,449 system calls) | 75.5 ms | 74x | 48x |
+| clock reads under a 1 ms timer signal | 1.0 ms | 3,162x | 222x |
 
-Every system call currently costs two ptrace stops, which is why the call-heavy program is
-slow. Removing most of those stops is on the roadmap.
+A ptrace stop costs tens of microseconds, and a traced system call costs two of them. So the
+common calls that never block (the stat family, `statx`, xattrs, `readlink`, clock reads,
+`close`, `lseek`, most of `fcntl`, opening directories) are recorded inside the program
+instead, by `libtapedeck_preload.so`: a seccomp filter lets calls through untraced from one
+`syscall` instruction in a small assembly gadget, and the library's replacements for those
+glibc functions write each call and its results to a buffer that tapedeck copies into the
+trace at the next stop. Replay is still checked at every event. Loading the library costs
+about a dozen traced calls at startup (the compute loop row). Calls glibc makes internally
+(`readdir` in `find`) still stop; see the [roadmap](docs/PLAN.md).
 
 ## License
 

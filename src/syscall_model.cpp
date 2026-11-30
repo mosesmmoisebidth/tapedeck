@@ -156,6 +156,7 @@ bool record_blocks(uint64_t nr) {
 }
 
 bool capture_outputs(pid_t tid, Event& e) {
+  if (e.nr == 1000 || e.nr == 1001) return true;  // the preload's own calls: no outputs
   const uint64_t* a = e.args;
   const int64_t r = e.ret;
   const bool ok = r >= 0;
@@ -380,7 +381,7 @@ bool capture_outputs(pid_t tid, Event& e) {
     case SYS_munlockall: case SYS_msync: case SYS_readahead: case SYS_rseq:
     case SYS_timer_create: case SYS_timer_delete: case SYS_capset: case SYS_mknod:
     case SYS_mknodat: case SYS_sched_getscheduler: case SYS_ioprio_get: case SYS_ioprio_set:
-    case SYS_splice: case SYS_tee: case SYS_signalfd4:
+    case SYS_splice: case SYS_tee: case SYS_signalfd4: case SYS_seccomp:
 #ifdef SYS_close_range
     case SYS_close_range:
 #endif

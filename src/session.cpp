@@ -37,6 +37,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <map>
+#include <set>
 
 #include "format.hpp"
 #include "launch.hpp"
@@ -127,6 +129,7 @@ struct ReplaySession::Impl {
   SessionOptions opt;
   std::vector<Event> ev;
   std::vector<bool> natural;  // signal events the replay causes by itself
+  std::vector<uint64_t> flush_at;  // event -> preload buffer emptied there (0: none)
   std::map<std::string, std::string> meta;
   std::vector<std::string> env;
   uint32_t rec_pid = 0;
@@ -376,6 +379,27 @@ struct ReplaySession::Impl {
     }
     rec_pid = ev[0].tid;
     cur_tid = rec_pid;
+    // The recorder empties a thread's preload buffer (zeroes its header) at
+    // the first stop of that thread after calls were buffered, and writes
+    // the buffered calls just before the event of that stop. The program
+    // reads the header, so replay zeroes it at the same events.
+    flush_at.assign(ev.size(), 0);
+    {
+      std::map<uint32_t, uint64_t> buf;  // recorded thread -> its buffer
+      std::set<uint32_t> dirty;          // threads with buffered calls since the last flush
+      for (size_t i = 0; i < ev.size(); ++i) {
+        const Event& x = ev[i];
+        bool stop_of_its_own = x.kind == EventKind::kSyscall || x.kind == EventKind::kSwitch ||
+                               x.kind == EventKind::kSignal || x.kind == EventKind::kRdtsc;
+        if (x.kind == EventKind::kSyscall && x.buffered) {
+          dirty.insert(x.tid);
+          continue;
+        }
+        if (stop_of_its_own && dirty.erase(x.tid)) flush_at[i] = buf[x.tid];
+        if (x.kind == EventKind::kSyscall && x.nr == 1000) buf[x.tid] = x.args[0];
+        if (x.kind == EventKind::kExec) buf.erase(x.tid);
+      }
+    }
     natural.assign(ev.size(), false);
     for (size_t i = 0; i < ev.size(); ++i) {
       const Event& x = ev[i];
@@ -577,6 +601,7 @@ struct ReplaySession::Impl {
           handled = true;
           return;
         }
+        preload_flush(st.pos);
         st.pos++;
         const Event* next = peek();
         if (next && !switch_to(next->tid)) return;
@@ -657,6 +682,7 @@ struct ReplaySession::Impl {
           if (!land_in_code(e->ticks, want, mode, hits, &interrupted, bp_stop)) return false;
           if (interrupted) return false;
         }
+        preload_flush(st.pos);
         st.pos++;
         const Event* next = peek();
         if (next && !switch_to(next->tid)) return false;
@@ -937,6 +963,7 @@ struct ReplaySession::Impl {
       if (interrupted && *interrupted) return 0;
     }
     set_siginfo(*e);
+    preload_flush(st.pos);
     st.pos++;
     stats.signals++;
     return e->signo;
@@ -975,6 +1002,7 @@ struct ReplaySession::Impl {
     if (!check_position(*e, info.instruction_pointer, syscall_name(e->nr).c_str())) return;
 
     size_t idx = st.pos++;
+    preload_flush(idx);
     ReplayMode mode = record_blocks(e->nr) ? ReplayMode::kEmulate : replay_mode(e->nr);
     user_regs_struct r{};
     if (!get_regs(pid, &r)) {
@@ -1181,6 +1209,7 @@ struct ReplaySession::Impl {
     if (st.inject_pending && sig == st.inject_pending) {
       st.inject_pending = 0;
       if (const Event* e = peek()) set_siginfo(*e);
+      preload_flush(st.pos);
       st.pos++;
       stats.signals++;
       return sig;
@@ -1205,6 +1234,7 @@ struct ReplaySession::Impl {
             return 0;
           }
           if (!check_position(*e, r.rip, "this clock read")) return 0;
+          preload_flush(st.pos);
           st.pos++;
           r.rax = e->tsc & 0xffffffffu;
           r.rdx = e->tsc >> 32;
@@ -1226,6 +1256,7 @@ struct ReplaySession::Impl {
       return 0;
     }
     if (!check_position(*e, r.rip, signal_name(sig).c_str())) return 0;
+    preload_flush(st.pos);
     st.pos++;
     stats.signals++;
     return sig;
@@ -1258,6 +1289,13 @@ struct ReplaySession::Impl {
       got.wait_status = status;
       diverge("the program " + format_event(got) + ", the recording " + format_event(*e));
     }
+  }
+
+  // Event `idx` is where the recorder emptied a preload buffer: do the same.
+  void preload_flush(size_t idx) {
+    if (idx >= flush_at.size() || !flush_at[idx]) return;
+    uint64_t zero = 0;  // count and used
+    if (!mem.write(flush_at[idx], &zero, sizeof zero)) diverge("cannot empty the preload's buffer");
   }
 
   void apply_mem_writes(const Event& e) {

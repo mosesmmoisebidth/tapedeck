@@ -110,6 +110,8 @@ const Table& table() {
 }  // namespace
 
 std::string syscall_name(uint64_t nr) {
+  if (nr == 1000) return "tapedeck_register";  // the preload announcing its buffer
+  if (nr == 1001) return "tapedeck_flush";     // the preload's buffer is full
   if (nr < kMaxNr && table().names[nr]) return table().names[nr];
   return strprintf("syscall_%llu", static_cast<unsigned long long>(nr));
 }

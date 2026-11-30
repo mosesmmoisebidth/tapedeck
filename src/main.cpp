@@ -19,7 +19,7 @@ void usage(FILE* f) {
           "usage: tapedeck <command> [options]\n"
           "\n"
           "commands:\n"
-          "  record [-o DIR] [--no-ticks] [--] PROGRAM [ARGS...]\n"
+          "  record [-o DIR] [--no-ticks] [--no-buffer] [--] PROGRAM [ARGS...]\n"
           "             run PROGRAM and record everything it receives\n"
           "  replay [-q] [TRACE_DIR]\n"
           "             run the recording again, exactly (default: the latest recording)\n"
@@ -58,10 +58,17 @@ int cmd_record(int argc, char** argv) {
       o.trace_dir = argv[++i];
     } else if (a == "--no-ticks") {
       o.use_ticks = false;
+    } else if (a == "--no-buffer") {
+      o.use_buffer = false;
     } else if (a == "-q" || a == "--quiet") {
       o.quiet = true;
     } else if (a == "-h" || a == "--help") {
-      printf("usage: tapedeck record [-o DIR] [--no-ticks] [-q] [--] PROGRAM [ARGS...]\n");
+      printf(
+          "usage: tapedeck record [-o DIR] [--no-ticks] [--no-buffer] [-q] [--] PROGRAM [ARGS...]\n"
+          "  -o DIR       where to save the trace (default: a new directory under the trace root)\n"
+          "  --no-ticks   do not use the hardware branch counter\n"
+          "  --no-buffer  stop for every system call (no in-process recording by the preload)\n"
+          "  -q           no summary or warnings\n");
       return 0;
     } else if (!a.empty() && a[0] == '-') {
       fprintf(stderr, "tapedeck record: unknown option %s\n", a.c_str());
@@ -72,18 +79,20 @@ int cmd_record(int argc, char** argv) {
   }
   for (; i < argc; ++i) o.argv.push_back(argv[i]);
   if (o.argv.empty()) {
-    fprintf(stderr, "usage: tapedeck record [-o DIR] [--no-ticks] [-q] [--] PROGRAM [ARGS...]\n");
+    fprintf(stderr, "usage: tapedeck record [-o DIR] [--no-ticks] [--no-buffer] [-q] [--] PROGRAM [ARGS...]\n");
     return 2;
   }
 
   RecordResult r = record(o);
   if (!r.started) return r.exit_code ? r.exit_code : 127;
   if (!o.quiet) {
+    std::string in_process =
+        r.buffered ? " (" + std::to_string(r.buffered) + " recorded inside the process)" : std::string();
     fprintf(stderr,
-            "\ntapedeck: recorded %llu events (%llu system calls, %llu clock reads, %llu signals)"
+            "\ntapedeck: recorded %llu events (%llu system calls%s, %llu clock reads, %llu signals)"
             " in %.3f s\n",
             static_cast<unsigned long long>(r.events), static_cast<unsigned long long>(r.syscalls),
-            static_cast<unsigned long long>(r.clock_reads),
+            in_process.c_str(), static_cast<unsigned long long>(r.clock_reads),
             static_cast<unsigned long long>(r.signals), r.seconds);
     fprintf(stderr, "tapedeck: trace saved to %s\n", r.trace_dir.c_str());
   }

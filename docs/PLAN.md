@@ -53,10 +53,11 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 
 ## Phases
 
-Done: Phases 0 to 5, Phase 7 and tapedeck studio. Next: Phase 8 (speed). Open items: child
+Done: Phases 0 to 5, Phase 7, the first part of Phase 8 and tapedeck studio. Open items: child
 processes (fork), checkpoints inside multithreaded stretches (today going back there replays
-from the last single-threaded checkpoint), and a thread exiting with pthread_exit while it is
-the process's first thread.
+from the last single-threaded checkpoint), a thread exiting with pthread_exit while it is the
+process's first thread, buffering calls glibc makes internally (patching its syscall
+instructions at run time), and replaying buffered calls without a stop each.
 
 ### tapedeck studio (done)
 A desktop debugger built with Dear ImGui (docking) on SDL2 and OpenGL 3, Zydis for
@@ -119,6 +120,39 @@ replays every time.
 A seccomp-bpf filter plus a small library loaded into the program, so common system calls are
 recorded inside the process without a ptrace stop (the syscall buffering idea from rr).
 Published benchmarks against native runs and against rr.
+
+**First part (done).** `libtapedeck_preload.so` (preload/) is loaded with `LD_PRELOAD`. Its
+constructor installs a seccomp filter whose only rule is: a system call made from one
+instruction, the `syscall` in a nine-instruction assembly gadget (preload/gadget.S), is
+allowed; every other call stops for tapedeck (`SECCOMP_RET_TRACE`). It then replaces the glibc
+functions for calls that never block (stat family, `statx`, xattrs, `readlink`, clock reads,
+`close`, `lseek`, most of `fcntl`, and `open`/`openat` of directories or with `O_NONBLOCK`). Each
+makes its call through the gadget and appends the call, its result, every byte the kernel
+wrote and its path strings to a 1 MB buffer per thread. The recorder runs threads with
+`PTRACE_CONT` and sees only the remaining calls, as seccomp stops; at each stop it copies the
+thread's buffer into the trace, in order, as ordinary events marked "in process", and zeroes
+the header.
+
+Details that keep replay exact:
+- Replay runs the same library without the filter (the `seccomp` call is emulated), so each
+  buffered call stops like any other and is answered from the trace. The program's code path,
+  and so its branch count, is identical in both.
+- The program reads the buffer header, so replay zeroes it at the same events as the recorder
+  (computed from the trace: the first stop of a thread after it buffered calls).
+- A signal or a time slice can arrive between a buffered call and the end of its record. The
+  header has a busy flag; the recorder single-steps the thread until the record is complete,
+  holding the signal back, then delivers it with its original siginfo. A signal handler
+  calling a buffered function in the middle of another one makes its call the traced way.
+- Calls that may block are never buffered: a thread blocked in a buffered call would hold the
+  CPU while the recorder waits for its next stop.
+
+Measured (i7-1165G7, WSL2): `ls -la /usr/bin` 71x slower than native with every call stopping,
+4.4x with the library; `find` 74x to 48x (the rest are calls glibc makes internally, through
+no function a library can replace); a loop reading the clock under a 1 ms timer 3,162x to 222x.
+
+**Next.** Patch the `syscall` instructions inside glibc at run time so its internal calls
+(`readdir`, `opendir`, `closedir`) are buffered too, and let replay answer buffered calls
+without two stops each.
 
 ### Phase 9: release polish
 Static binaries, a `.deb`, an install script, docs, the demo GIF and a write-up.

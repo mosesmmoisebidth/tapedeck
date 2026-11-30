@@ -6,6 +6,12 @@
 // thread's tick count (retired conditional branches in user space). For every
 // call that replay will emulate, we also save each byte the kernel wrote into
 // the program's memory, so replay can write the same bytes back.
+//
+// Faster path (preload/preload.c): the most common calls are recorded inside
+// the program by a preloaded library, behind a seccomp filter that lets only
+// its one syscall instruction through untraced. The thread then runs freely
+// (PTRACE_CONT) and stops only for the other calls, as seccomp stops, where we
+// copy the library's buffer into the trace.
 #include "recorder.hpp"
 
 #include <elf.h>
@@ -31,8 +37,10 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 
+#include "format.hpp"
 #include "launch.hpp"
 #include "perf_ticks.hpp"
 #include "ptrace_abi.hpp"
@@ -48,6 +56,43 @@ namespace fs = std::filesystem;
 
 namespace td {
 namespace {
+
+// libtapedeck_preload.so: next to the tapedeck binary (a build tree), or in
+// ../lib/tapedeck (an installed tree). Empty if there is none.
+std::string find_preload() {
+  std::error_code ec;
+  fs::path dir = fs::read_symlink("/proc/self/exe", ec).parent_path();
+  if (ec) return "";
+  for (const fs::path& p : {dir / "libtapedeck_preload.so", dir / ".." / "lib" / "tapedeck" / "libtapedeck_preload.so"}) {
+    if (fs::is_regular_file(p, ec)) return fs::canonical(p, ec).string();
+  }
+  return "";
+}
+
+// Sets environment variables until restore() (or destruction) puts the old
+// values back.
+class EnvOverride {
+ public:
+  ~EnvOverride() { restore(); }
+  void set(const char* name, const std::string& value) {
+    const char* old = getenv(name);
+    saved_.push_back({name, old ? std::optional<std::string>(old) : std::nullopt});
+    setenv(name, value.c_str(), 1);
+  }
+  void restore() {
+    for (auto it = saved_.rbegin(); it != saved_.rend(); ++it) {
+      if (it->second) {
+        setenv(it->first.c_str(), it->second->c_str(), 1);
+      } else {
+        unsetenv(it->first.c_str());
+      }
+    }
+    saved_.clear();
+  }
+
+ private:
+  std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
+};
 
 // With more than one thread, only one runs user code at a time (see run()).
 enum class TState {
@@ -76,7 +121,12 @@ struct Thread {
   int signal_pending = 0;       // stopped at a signal-delivery stop while off the CPU
   TicksInterrupt slice;
   uint64_t slice_end = 0;
+  bool seccomp_mode = false;  // the preload's filter is on: only traced calls stop us
+  uint64_t buf_addr = 0;      // the preload's buffer in this thread, once announced
+  bool gone = false;          // ended while we were stepping it; the main loop reaps it
 };
+
+constexpr uint64_t kBufHeader = 16;  // the preload's struct td_header
 
 // System calls that can wait for another thread (or the outside world). A
 // thread entering one gives up the CPU, or the others could never wake it.
@@ -145,6 +195,8 @@ class Recorder {
   void write(const Event& e);
   void on_syscall_stop(Thread& t);
   void finish_syscall(Thread& t);
+  void flush_buffer(Thread& t);
+  bool leave_preload(Thread& t);
   bool multi_threaded() const;
   void resume(Thread& t, int sig);
   void schedule(Thread& t);
@@ -169,6 +221,8 @@ class Recorder {
   std::set<std::string> copied_files_;
   pid_t main_pid_ = -1;
   pid_t running_ = -1;          // the thread on the CPU, or -1
+  uint64_t gadget_ret_ = 0;     // the preload's untraced syscall instruction (the address after it)
+  std::vector<std::pair<pid_t, int>> deferred_exits_;  // threads that ended while being stepped
   std::deque<pid_t> runq_;      // runnable threads, round robin
   bool launched_ = false;  // the main program has been exec'd
   bool default_dir_ = false;
@@ -196,7 +250,10 @@ void Recorder::write(const Event& e) {
   out_.write(e);
   res_.events++;
   switch (e.kind) {
-    case EventKind::kSyscall: res_.syscalls++; break;
+    case EventKind::kSyscall:
+      res_.syscalls++;
+      if (e.buffered) res_.buffered++;
+      break;
     case EventKind::kRdtsc: res_.clock_reads++; break;
     case EventKind::kSignal: res_.signals++; break;
     case EventKind::kThreadStart: res_.threads++; break;
@@ -265,7 +322,21 @@ void Recorder::on_syscall_stop(Thread& t) {
     if (!opt_.quiet) warn("PTRACE_GET_SYSCALL_INFO failed for thread %d", t.tid);
     return;
   }
-  if (info.op == kSyscallInfoEntry) {
+  // A seccomp stop (the preload's filter is on) is the entry of a traced
+  // call; its nr and arguments sit where an entry stop's do.
+  constexpr uint8_t kSyscallInfoSeccomp = 3;
+  if (info.op == kSyscallInfoEntry || info.op == kSyscallInfoSeccomp) {
+    // A thread resumed to stop at every call (not yet running freely) shows
+    // both an entry stop and a seccomp stop for the same call: keep the first.
+    if (info.op == kSyscallInfoSeccomp && (t.in_syscall || !t.seccomp_mode)) return;
+    if (gadget_ret_ && info.instruction_pointer == gadget_ret_) {
+      // A buffered call that stopped anyway (a filter left over from before
+      // an exec): the preload records it, so we let it pass.
+      t.record_pending = false;
+      t.in_syscall = true;
+      return;
+    }
+    flush_buffer(t);  // calls the preload recorded since the last stop come first
     Event& e = t.pending;
     e = Event{};
     e.kind = EventKind::kSyscall;
@@ -274,6 +345,13 @@ void Recorder::on_syscall_stop(Thread& t) {
     e.rip = info.instruction_pointer;
     e.nr = info.entry.nr;
     for (int i = 0; i < 6; ++i) e.args[i] = info.entry.args[i];
+    if (e.nr == 1000) {
+      // The preload announces this thread's buffer, with its filter on: from
+      // here on only traced calls stop the thread (and threads it starts).
+      t.buf_addr = e.args[0];
+      gadget_ret_ = e.args[1];
+      t.seccomp_mode = true;
+    }
     // Before the first exec, the child is still running tapedeck's own
     // launcher code. Only its final execve belongs in the trace.
     t.record_pending = launched_ || t.tid != main_pid_ || e.nr == SYS_execve;
@@ -343,6 +421,100 @@ void Recorder::finish_syscall(Thread& t) {
   }
 }
 
+// Copies the calls the preload recorded in this thread into the trace, in
+// order, and empties its buffer. Replay zeroes the same header at the same
+// events, so the preload behaves identically there.
+void Recorder::flush_buffer(Thread& t) {
+  if (!t.buf_addr) return;
+  uint32_t hdr[2] = {0, 0};  // count, used (then busy and padding)
+  if (!read_tracee(t.tid, t.buf_addr, hdr, sizeof hdr) || hdr[0] == 0) return;
+  {
+    std::string data(hdr[1], '\0');
+    if (hdr[1] && !read_tracee(t.tid, t.buf_addr + kBufHeader, data.data(), data.size())) return;
+    size_t off = 0;
+    auto get = [&](void* p, size_t n) {
+      if (off + n > data.size()) return false;
+      memcpy(p, data.data() + off, n);
+      off += n;
+      return true;
+    };
+    for (uint32_t i = 0; i < hdr[0]; ++i) {
+      Event e;
+      e.kind = EventKind::kSyscall;
+      e.tid = static_cast<uint32_t>(t.tid);
+      e.ticks = kNoTicks;
+      e.rip = gadget_ret_;
+      e.buffered = true;
+      int64_t v = 0;
+      bool ok = get(&v, 8);
+      e.nr = static_cast<uint64_t>(v);
+      for (uint64_t& a : e.args) {
+        ok = ok && get(&v, 8);
+        a = static_cast<uint64_t>(v);
+      }
+      ok = ok && get(&v, 8);
+      e.ret = v;
+      uint32_t n = 0;
+      ok = ok && get(&n, 4);
+      for (uint32_t j = 0; ok && j < n; ++j) {
+        uint64_t addr = 0;
+        uint32_t len = 0;
+        ok = get(&addr, 8) && get(&len, 4);
+        std::string bytes(len, '\0');
+        ok = ok && get(bytes.data(), len);
+        if (ok) e.blobs.push_back({BlobTag::kMemWrite, addr, std::move(bytes)});
+      }
+      uint32_t ns = 0;
+      ok = ok && get(&ns, 4);
+      for (uint32_t j = 0; ok && j < ns; ++j) {  // string arguments, for display
+        uint32_t arg = 0;
+        uint32_t len = 0;
+        ok = get(&arg, 4) && get(&len, 4);
+        std::string bytes(len, '\0');
+        ok = ok && get(bytes.data(), len);
+        if (ok) e.blobs.push_back({BlobTag::kStringArg, arg, std::move(bytes)});
+      }
+      if (!ok) {
+        if (!opt_.quiet) warn("the preload's buffer in thread %d is damaged", t.tid);
+        break;
+      }
+      write(e);
+    }
+  }
+  ptrace(PTRACE_POKEDATA, t.tid, reinterpret_cast<void*>(t.buf_addr), nullptr);  // count = used = 0
+}
+
+// The thread was stopped (a signal, a preemption) while the preload was
+// between a buffered call and the end of its record. Let it finish the
+// record first, single-stepping with the stop's signal held back, so each
+// buffered call lies wholly before the stop. Returns false if the thread
+// ended meanwhile (its status is handled by the main loop).
+bool Recorder::leave_preload(Thread& t) {
+  if (!t.buf_addr) return true;
+  static const bool debug = getenv("TAPEDECK_DEBUG_PRELOAD") != nullptr;
+  for (int i = 0; i < 1000000; ++i) {
+    uint32_t busy = 0;
+    if (!read_tracee(t.tid, t.buf_addr + 8, &busy, sizeof busy) || busy == 0) {
+      if (debug && i) warn("thread %d finished a buffered call first (%d steps)", t.tid, i);
+      return true;
+    }
+    if (ptrace(PTRACE_SINGLESTEP, t.tid, nullptr, nullptr) != 0) return true;
+    int st = 0;
+    if (waitpid(t.tid, &st, __WALL) != t.tid) return true;
+    if (!WIFSTOPPED(st)) {
+      deferred_exits_.push_back({t.tid, st});
+      t.gone = true;
+      return false;
+    }
+    int s = WSTOPSIG(st);
+    if (s != SIGTRAP && s != kTicksInterruptSignal && warned_.insert(~0ull).second && !opt_.quiet) {
+      warn("%s arrived while thread %d was finishing a buffered call and was dropped", signal_name(s).c_str(),
+           t.tid);
+    }
+  }
+  return true;
+}
+
 bool Recorder::multi_threaded() const { return threads_.size() > 1; }
 
 void Recorder::resume(Thread& t, int sig) {
@@ -351,8 +523,11 @@ void Recorder::resume(Thread& t, int sig) {
     t.slice_end = t.ticks.read() + kTimeSlice;
     t.slice.arm(t.tid, res_.ticks_event, kTimeSlice);
   }
-  if (ptrace(PTRACE_SYSCALL, t.tid, nullptr, reinterpret_cast<void*>(static_cast<long>(sig))) != 0 &&
-      errno != ESRCH && !opt_.quiet) {
+  // With the preload's filter on, run freely: only traced calls stop the
+  // thread (as seccomp stops). Inside a traced call we still want its exit.
+  __ptrace_request how = t.seccomp_mode && !t.in_syscall ? PTRACE_CONT : PTRACE_SYSCALL;
+  if (ptrace(how, t.tid, nullptr, reinterpret_cast<void*>(static_cast<long>(sig))) != 0 && errno != ESRCH &&
+      !opt_.quiet) {
     warn("cannot resume thread %d: %s", t.tid, strerror(errno));
   }
 }
@@ -386,6 +561,7 @@ void Recorder::switch_away(Thread& t, uint8_t reason) {
     e.rip = t.pending.rip;
     e.nr = t.pending.nr;
   } else {
+    flush_buffer(t);
     e.ticks = t.ticks.read();
     user_regs_struct r{};
     if (get_regs(t.tid, &r)) {
@@ -413,6 +589,10 @@ void Recorder::schedule(Thread& t) {
   t.state = TState::kRunning;
   running_ = t.tid;
   t.slice_end = 0;
+  if (t.gone) {
+    running_ = -1;
+    return;
+  }
   resume(t, deliver);
 }
 
@@ -420,6 +600,10 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
   switch (event) {
     case PTRACE_EVENT_EXEC: {
       if (t.tid == main_pid_) launched_ = true;
+      // A new program: its preload (if any) announces a new buffer. A filter
+      // from before stays on, so the thread still runs freely between stops.
+      t.buf_addr = 0;
+      gadget_ret_ = 0;
       Event e;
       e.kind = EventKind::kExec;
       e.tid = static_cast<uint32_t>(t.tid);
@@ -455,6 +639,10 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       unsigned long child = 0;
       ptrace(PTRACE_GETEVENTMSG, t.tid, nullptr, &child);
       Thread& c = thread(static_cast<pid_t>(child));
+      // The filter is inherited. A new thread announces a buffer of its own;
+      // a child process has a copy of its parent's, at the same address.
+      c.seccomp_mode = t.seccomp_mode;
+      if (event != PTRACE_EVENT_CLONE) c.buf_addr = t.buf_addr;
       Event e;
       e.kind = EventKind::kThreadStart;
       e.tid = static_cast<uint32_t>(c.tid);
@@ -511,6 +699,14 @@ bool Recorder::try_emulate_rdtsc(Thread& t) {
 int Recorder::on_signal_stop(Thread& t, int sig) {
   siginfo_t si{};
   if (ptrace(PTRACE_GETSIGINFO, t.tid, nullptr, &si) != 0) return 0;  // group-stop
+  bool fault = (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) && si.si_code > 0;
+  if (!fault) {
+    // An asynchronous signal can wait until a buffered call's record is
+    // complete; it is then delivered from there, with its own siginfo.
+    if (!leave_preload(t)) return 0;
+    ptrace(PTRACE_SETSIGINFO, t.tid, nullptr, &si);
+  }
+  flush_buffer(t);
   if (sig == SIGSEGV && si.si_code == SI_KERNEL && try_emulate_rdtsc(t)) return 0;
   Event e;
   e.kind = EventKind::kSignal;
@@ -611,6 +807,7 @@ void Recorder::save_meta(bool finished) {
     m.push_back({"exit_code", std::to_string(res_.exit_code)});
     m.push_back({"events", std::to_string(res_.events)});
     m.push_back({"syscalls", std::to_string(res_.syscalls)});
+    m.push_back({"syscalls_in_process", std::to_string(res_.buffered)});
     m.push_back({"clock_reads", std::to_string(res_.clock_reads)});
     m.push_back({"signals", std::to_string(res_.signals)});
     m.push_back({"threads", std::to_string(res_.threads)});
@@ -635,6 +832,19 @@ RecordResult Recorder::run() {
   if (!out_.open(res_.trace_dir + "/events")) {
     die("cannot write %s/events: %s", res_.trace_dir.c_str(), strerror(errno));
   }
+  // The preload goes into the program's environment (and so into the
+  // recorded one, which replay uses), not into ours for longer than the launch.
+  EnvOverride preload_env;
+  if (opt_.use_buffer && !getenv("TAPEDECK_NO_BUFFER")) {
+    std::string lib = find_preload();
+    if (!lib.empty()) {
+      const char* cur = getenv("LD_PRELOAD");
+      preload_env.set("LD_PRELOAD", cur && *cur ? lib + ":" + cur : lib);
+      preload_env.set("TAPEDECK_BUFFER", "1");
+    } else if (!opt_.quiet) {
+      warn("libtapedeck_preload.so not found next to tapedeck; every system call will stop (slower)");
+    }
+  }
   save_env();
   save_meta(false);
 
@@ -644,6 +854,7 @@ RecordResult Recorder::run() {
   double t0 = now_seconds();
   main_pid_ = launch_traced(spec);
   if (main_pid_ < 0) die("fork failed: %s", strerror(errno));
+  preload_env.restore();
 
   // Ctrl-C reaches the program through the terminal. We ignore it ourselves
   // so the trace still gets written when the program dies from it.
@@ -656,8 +867,8 @@ RecordResult Recorder::run() {
   if (waitpid(main_pid_, &st, 0) != main_pid_) die("waitpid failed: %s", strerror(errno));
   if (WIFEXITED(st) && WEXITSTATUS(st) == 126) die("ptrace(PTRACE_TRACEME) failed");
   if (!WIFSTOPPED(st)) die("the program did not stop under ptrace");
-  long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC |
-                 PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK;
+  long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC | PTRACE_O_TRACECLONE |
+                 PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACESECCOMP;
   if (ptrace(PTRACE_SETOPTIONS, main_pid_, nullptr, reinterpret_cast<void*>(options)) != 0) {
     die("PTRACE_SETOPTIONS failed: %s", strerror(errno));
   }
@@ -674,6 +885,12 @@ RecordResult Recorder::run() {
   // at its exact position, so replay can interleave the threads identically.
   int main_status = 0;
   for (;;) {
+    while (!deferred_exits_.empty()) {
+      auto [tid, status] = deferred_exits_.back();
+      deferred_exits_.pop_back();
+      on_exit(tid, status);
+      if (tid == main_pid_) main_status = status;
+    }
     if (running_ < 0) {
       if (Thread* next = pick_next()) {
         schedule(*next);
@@ -710,7 +927,7 @@ RecordResult Recorder::run() {
     if (t.tid != running_) {
       // Off the CPU: a thread waiting in a system call came back, or got a
       // signal there. It waits for the CPU like everyone else.
-      if (sig == kSyscallStopSig) {
+      if (sig == kSyscallStopSig || (sig == SIGTRAP && event == PTRACE_EVENT_SECCOMP)) {
         on_syscall_stop(t);
       } else if (sig == SIGTRAP && event != 0) {
         on_ptrace_event(t, event);
@@ -722,7 +939,7 @@ RecordResult Recorder::run() {
     }
 
     int deliver = 0;
-    if (sig == kSyscallStopSig) {
+    if (sig == kSyscallStopSig || (sig == SIGTRAP && event == PTRACE_EVENT_SECCOMP)) {
       on_syscall_stop(t);
       if (t.in_syscall && t.record_pending && multi_threaded() && may_block(t.pending)) {
         switch_away(t, kSwitchBlocked);
@@ -737,14 +954,17 @@ RecordResult Recorder::run() {
       ptrace(PTRACE_GETSIGINFO, t.tid, nullptr, &si);
       bool slice_over = si.si_code > 0 && si.si_code <= 6 && t.slice_end && t.ticks.read() + 1000 >= t.slice_end;
       if (slice_over && multi_threaded()) {
+        if (!leave_preload(t)) continue;
         switch_away(t, kSwitchPreempted);
         make_runnable(t);
         continue;
       }
       if (!(si.si_code > 0 && si.si_code <= 6)) deliver = on_signal_stop(t, sig);  // the program's own SIGSTKFLT
+      if (t.gone) continue;
     } else {
       deliver = on_signal_stop(t, sig);
     }
+    if (t.gone) continue;
     resume(t, deliver);
   }
   res_.seconds = now_seconds() - t0;

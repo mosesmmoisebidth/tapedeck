@@ -11,6 +11,7 @@ struct RecordOptions {
   std::vector<std::string> argv;
   std::string trace_dir;              // empty: next free directory under the trace root
   bool use_ticks = true;              // use the hardware branch counter if it is exact
+  bool use_buffer = true;             // record common calls inside the program (the preload)
   bool quiet = false;                 // no warnings or summary on stderr
   bool child_output_to_null = false;  // send the program's stdout and stderr to /dev/null
 };
@@ -21,6 +22,7 @@ struct RecordResult {
   std::string trace_dir;
   uint64_t events = 0;
   uint64_t syscalls = 0;
+  uint64_t buffered = 0;  // of those, recorded inside the program by the preload
   uint64_t clock_reads = 0;
   uint64_t signals = 0;
   uint64_t threads = 1;

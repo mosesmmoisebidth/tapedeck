@@ -20,7 +20,7 @@
 namespace td {
 
 inline constexpr char kTraceMagic[8] = {'T', 'A', 'P', 'E', 'D', 'E', 'C', 'K'};
-inline constexpr uint32_t kTraceVersion = 3;
+inline constexpr uint32_t kTraceVersion = 4;
 
 enum class EventKind : uint8_t {
   kExec = 1,         // the program image was replaced (execve succeeded)
@@ -64,6 +64,7 @@ struct Event {
   uint64_t args[6] = {};
   int64_t ret = 0;
   bool returned = true;  // false for exit/exit_group, or a thread that died inside the call
+  bool buffered = false; // recorded inside the program by the preload, without a ptrace stop
 
   // kRdtsc
   uint64_t tsc = 0;

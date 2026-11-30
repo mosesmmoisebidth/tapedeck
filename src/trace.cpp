@@ -122,7 +122,7 @@ void TraceWriter::write(const Event& e) {
       w.u64(e.nr);
       for (uint64_t a : e.args) w.u64(a);
       w.u64(static_cast<uint64_t>(e.ret));
-      w.u8(e.returned ? 1 : 0);
+      w.u8(static_cast<uint8_t>((e.returned ? 1 : 0) | (e.buffered ? 2 : 0)));
       break;
     case EventKind::kRdtsc:
       w.u64(e.tsc);
@@ -208,7 +208,11 @@ bool read_trace_events(const std::string& path, std::vector<Event>* out, std::st
         e.nr = d.u64();
         for (uint64_t& a : e.args) a = d.u64();
         e.ret = static_cast<int64_t>(d.u64());
-        e.returned = d.u8() != 0;
+        {
+          uint8_t flags = d.u8();
+          e.returned = (flags & 1) != 0;
+          e.buffered = (flags & 2) != 0;
+        }
         break;
       case EventKind::kRdtsc:
         e.tsc = d.u64();

@@ -130,9 +130,25 @@ if grep -q "fast mode" "$T/env.txt"; then
   else
     bad "threads time travel"; cat "$T/tt.txt"
   fi
+  # Calls recorded inside the process by the preload, under fire: a timer
+  # signal (whose handler makes the same call) or a time slice landing in the
+  # middle of one.
+  replay_same bufstress-signals "$P/bufstress" signals
+  replay_same bufstress-threads "$P/bufstress" threads
 fi
 mkdir "$T/dir" && touch "$T/dir/a" "$T/dir/b" && echo hi > "$T/dir/c"
 replay_same ls ls -la --time-style=+%s "$T/dir"
+# The preload records statx and friends inside the process. With it turned
+# off, every call stops for tapedeck as before; both ways replay.
+if "$TD" dump "$T/r-ls" | grep -q 'statx(AT_FDCWD, ".*(in process)'; then
+  ok "ls: statx calls recorded inside the process by the preload"
+else
+  bad "ls: no calls recorded by the preload"
+fi
+export TAPEDECK_NO_BUFFER=1
+replay_same ls-unbuffered ls -la --time-style=+%s "$T/dir"
+unset TAPEDECK_NO_BUFFER
+"$TD" dump "$T/r-ls-unbuffered" | grep -q "(in process)" && bad "TAPEDECK_NO_BUFFER still buffered calls"
 if command -v python3 > /dev/null; then
   replay_same python3 python3 -c 'import random, time, os; print(random.random(), time.time(), os.getpid())'
 fi

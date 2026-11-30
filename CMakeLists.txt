@@ -45,6 +45,17 @@ target_link_libraries(tapedeck PRIVATE tapedeck_core)
 target_compile_definitions(tapedeck PRIVATE TAPEDECK_VERSION="${PROJECT_VERSION}")
 target_compile_options(tapedeck PRIVATE -Wall -Wextra -Wshadow)
 
+# Loaded into recorded programs: records common system calls in process
+# (Phase 8). tapedeck looks for it next to its own binary.
+add_library(tapedeck_preload SHARED preload/preload.c preload/gadget.S)
+set_target_properties(tapedeck_preload PROPERTIES
+  OUTPUT_NAME tapedeck_preload
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+  C_VISIBILITY_PRESET default)
+target_compile_options(tapedeck_preload PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -Wall -Wextra -fno-builtin>)
+target_link_options(tapedeck_preload PRIVATE -Wl,-z,now)
+add_dependencies(tapedeck tapedeck_preload)
+
 # Small programs the tests record.
 enable_testing()
 foreach(prog hello rdtsc files loop random clock pid crash alarm watch)
@@ -58,7 +69,7 @@ endforeach()
 target_compile_options(td_test_watch PRIVATE -O0 -g)
 # Multithreaded test programs (Phase 7).
 find_package(Threads REQUIRED)
-foreach(prog race pingpong)
+foreach(prog race pingpong bufstress)
   add_executable(td_test_${prog} tests/programs/${prog}.c)
   set_target_properties(td_test_${prog} PROPERTIES
     OUTPUT_NAME ${prog}

@@ -72,6 +72,10 @@ std::string format_event(const Event& e) {
     case EventKind::kSyscall: {
       std::string s = format_call(e);
       if (!e.returned) return s + " = ?";
+      if (e.buffered) {
+        std::string r = e.ret < 0 && e.ret > -4096 ? "-1 " + errno_name(static_cast<int>(-e.ret)) : std::to_string(e.ret);
+        return s + " = " + r + "  (in process)";
+      }
       if (e.ret < 0 && e.ret > -4096) return s + " = -1 " + errno_name(static_cast<int>(-e.ret));
       if (syscall_returns_address(e.nr)) {
         return s + strprintf(" = 0x%llx", static_cast<unsigned long long>(e.ret));

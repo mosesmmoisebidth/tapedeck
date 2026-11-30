@@ -156,6 +156,22 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 cmake --install build --component tapedeck --prefix ~/.local
 ```
 
+**Windows.** tapedeck is built on Linux kernel features (ptrace, seccomp, the branch counter,
+`rdtsc` trapping) that Windows does not have, so on Windows it runs inside WSL 2 and debugs
+Linux programs; it does not record native `.exe` programs. The Windows release,
+`tapedeck-<version>-windows-x64.zip`, holds `tapedeck.exe`, a small native launcher
+([windows/tapedeck_win.cpp](windows/tapedeck_win.cpp)), and the Linux build:
+
+```
+.\tapedeck.exe install                    # puts the Linux build into WSL (~/.local), once
+.\tapedeck.exe record -- ls -la /usr/bin  # then every command runs inside WSL, in this folder
+.\tapedeck.exe studio                     # the window opens on the Windows desktop (WSLg)
+```
+
+Windows paths in arguments (`C:\...`) become WSL paths, exit codes pass through, and
+`TAPEDECK_WSL_DISTRO` picks a distribution other than the default. macOS has no equivalent
+of these kernel features and is not supported.
+
 ## Quick start
 
 ```

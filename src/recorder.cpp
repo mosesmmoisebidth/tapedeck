@@ -22,6 +22,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -124,6 +125,20 @@ struct Thread {
   bool seccomp_mode = false;  // the preload's filter is on: only traced calls stop us
   uint64_t buf_addr = 0;      // the preload's buffer in this thread, once announced
   bool gone = false;          // ended while we were stepping it; the main loop reaps it
+  bool main_process = false;  // a thread of the recorded process (not of a child process)
+  uint64_t last_sp = 0;       // stack pointer at its last system call entry
+};
+
+// Patching libc's own system call sites (see Recorder::maybe_patch).
+struct PatchState {
+  uint64_t stub_area = 0;  // where the preload lets us write stubs, and how much room
+  uint64_t stub_size = 0;
+  uint64_t stub_used = 0;
+  uint64_t hook = 0;       // the preload's td_hook_entry
+  bool scanned = false;    // libc's code has been looked at
+  uint64_t libc_lo = 0, libc_hi = 0;  // libc's executable mapping
+  std::set<uint64_t> jump_targets;    // syscall instructions some jump may land on: never patched
+  std::set<uint64_t> done;            // sites (address after the syscall) patched or refused
 };
 
 constexpr uint64_t kBufHeader = 16;  // the preload's struct td_header
@@ -197,6 +212,8 @@ class Recorder {
   void finish_syscall(Thread& t);
   void flush_buffer(Thread& t);
   bool leave_preload(Thread& t);
+  void maybe_patch(Thread& t, Event& e);
+  void scan_libc(pid_t tid);
   bool multi_threaded() const;
   void resume(Thread& t, int sig);
   void schedule(Thread& t);
@@ -223,6 +240,9 @@ class Recorder {
   pid_t running_ = -1;          // the thread on the CPU, or -1
   uint64_t gadget_ret_ = 0;     // the preload's untraced syscall instruction (the address after it)
   std::vector<std::pair<pid_t, int>> deferred_exits_;  // threads that ended while being stepped
+  PatchState patch_;
+  uint64_t stops_ = 0;  // ptrace stops seen by the main loop (for TAPEDECK_DEBUG_PRELOAD)
+  double patch_seconds_ = 0, wait_seconds_ = 0, mapping_seconds_ = 0;
   std::deque<pid_t> runq_;      // runnable threads, round robin
   bool launched_ = false;  // the main program has been exec'd
   bool default_dir_ = false;
@@ -345,12 +365,19 @@ void Recorder::on_syscall_stop(Thread& t) {
     e.rip = info.instruction_pointer;
     e.nr = info.entry.nr;
     for (int i = 0; i < 6; ++i) e.args[i] = info.entry.args[i];
+    t.last_sp = info.stack_pointer;
     if (e.nr == 1000) {
       // The preload announces this thread's buffer, with its filter on: from
       // here on only traced calls stop the thread (and threads it starts).
+      // It also says where stubs for patched libc sites may go.
       t.buf_addr = e.args[0];
       gadget_ret_ = e.args[1];
       t.seccomp_mode = true;
+      if (t.main_process && !patch_.stub_area && e.args[2] && e.args[4]) {
+        patch_.stub_area = e.args[2];
+        patch_.stub_size = e.args[3];
+        patch_.hook = e.args[4];
+      }
     }
     // Before the first exec, the child is still running tapedeck's own
     // launcher code. Only its final execve belongs in the trace.
@@ -395,7 +422,9 @@ void Recorder::on_syscall_stop(Thread& t) {
                syscall_name(e.nr).c_str());
         }
       } else if (mode == ReplayMode::kMmap && e.ret >= 0) {
+        double m0 = now_seconds();
         capture_mapping(t.tid, e);
+        mapping_seconds_ += now_seconds() - m0;
       }
     }
     // The event goes into the trace when the thread runs user code again:
@@ -409,7 +438,12 @@ void Recorder::on_syscall_stop(Thread& t) {
 }
 
 void Recorder::finish_syscall(Thread& t) {
-  if (t.record_pending) write(t.pending);
+  if (t.record_pending) {
+    double p0 = now_seconds();
+    maybe_patch(t, t.pending);
+    patch_seconds_ += now_seconds() - p0;
+    write(t.pending);
+  }
   t.record_pending = false;
   if (t.exec_stashed) {
     write(t.exec_event);
@@ -486,33 +520,252 @@ void Recorder::flush_buffer(Thread& t) {
 
 // The thread was stopped (a signal, a preemption) while the preload was
 // between a buffered call and the end of its record. Let it finish the
-// record first, single-stepping with the stop's signal held back, so each
-// buffered call lies wholly before the stop. Returns false if the thread
-// ended meanwhile (its status is handled by the main loop).
+// record first, with the stop's signal held back, so each buffered call lies
+// wholly before the stop. A hardware watchpoint on the record's busy flag
+// lets it run at full speed and stops it right after it clears the flag
+// (single-stepping if the debug registers are unavailable). Returns false if
+// the thread ended meanwhile (its status is handled by the main loop).
 bool Recorder::leave_preload(Thread& t) {
   if (!t.buf_addr) return true;
-  static const bool debug = getenv("TAPEDECK_DEBUG_PRELOAD") != nullptr;
-  for (int i = 0; i < 1000000; ++i) {
-    uint32_t busy = 0;
-    if (!read_tracee(t.tid, t.buf_addr + 8, &busy, sizeof busy) || busy == 0) {
-      if (debug && i) warn("thread %d finished a buffered call first (%d steps)", t.tid, i);
-      return true;
-    }
-    if (ptrace(PTRACE_SINGLESTEP, t.tid, nullptr, nullptr) != 0) return true;
+  static const bool debug = env_flag("TAPEDECK_DEBUG_PRELOAD");
+  uint64_t flag = t.buf_addr + 8;
+  uint32_t busy = 0;
+  if (!read_tracee(t.tid, flag, &busy, sizeof busy) || busy == 0) return true;
+  // DR0 = the flag; DR7: local enable 0, break on writes (01), 4 bytes (11).
+  bool watch = set_debugreg(t.tid, 0, flag) && set_debugreg(t.tid, 7, 1ull | (1ull << 16) | (3ull << 18));
+  int stops = 0;
+  bool ok = true;
+  for (; stops < 1000000; ++stops) {
+    if (ptrace(watch ? PTRACE_CONT : PTRACE_SINGLESTEP, t.tid, nullptr, nullptr) != 0) break;
     int st = 0;
-    if (waitpid(t.tid, &st, __WALL) != t.tid) return true;
+    if (waitpid(t.tid, &st, __WALL) != t.tid) break;
     if (!WIFSTOPPED(st)) {
       deferred_exits_.push_back({t.tid, st});
       t.gone = true;
-      return false;
+      ok = false;
+      break;
     }
     int s = WSTOPSIG(st);
     if (s != SIGTRAP && s != kTicksInterruptSignal && warned_.insert(~0ull).second && !opt_.quiet) {
       warn("%s arrived while thread %d was finishing a buffered call and was dropped", signal_name(s).c_str(),
            t.tid);
     }
+    if (!read_tracee(t.tid, flag, &busy, sizeof busy) || busy == 0) break;
   }
-  return true;
+  if (watch && ok) {
+    set_debugreg(t.tid, 7, 0);
+    set_debugreg(t.tid, 6, 0);
+  }
+  if (debug) warn("thread %d finished a buffered call first (%d stops)", t.tid, stops + 1);
+  return ok;
+}
+
+// Finds libc's code and every place in it that a direct jump or call could
+// land on, among the `syscall` instructions of `mov $NR, %eax; syscall`
+// sites. Bytes are not decoded as instructions, so some of those "jumps" are
+// really parts of other instructions: that only makes us leave a site alone.
+void Recorder::scan_libc(pid_t tid) {
+  patch_.scanned = true;
+  double t0 = now_seconds();
+  struct Report {
+    double t0;
+    const PatchState& p;
+    ~Report() {
+      if (env_flag("TAPEDECK_DEBUG_PRELOAD")) {
+        warn("scanned libc (%llu KB) in %.1f ms: %zu syscall sites some jump may land on",
+             static_cast<unsigned long long>((p.libc_hi - p.libc_lo) / 1024), (now_seconds() - t0) * 1000,
+             p.jump_targets.size());
+      }
+    }
+  } report{t0, patch_};
+  std::ifstream maps(strprintf("/proc/%d/maps", tid));
+  std::string line, path;
+  while (std::getline(maps, line)) {
+    unsigned long lo = 0, hi = 0;
+    char perms[8] = {};
+    if (sscanf(line.c_str(), "%lx-%lx %7s", &lo, &hi, perms) != 3) continue;
+    if (perms[2] != 'x') continue;
+    size_t slash = line.rfind('/');
+    if (slash == std::string::npos || line.compare(slash + 1, std::string::npos, "libc.so.6") != 0) continue;
+    patch_.libc_lo = lo;
+    patch_.libc_hi = hi;
+    path = line.substr(line.find('/'));
+    break;
+  }
+  if (!patch_.libc_lo) return;
+
+  // The answer depends only on the libc file, so it is kept in a cache file
+  // named after the file's identity; only the first recording pays.
+  struct stat sb {};
+  std::string cache;
+  if (stat(path.c_str(), &sb) == 0) {
+    cache = strprintf("%s/cache/libc-scan-%llx-%llx-%llx-%llx", default_trace_root().c_str(),
+                      static_cast<unsigned long long>(sb.st_dev), static_cast<unsigned long long>(sb.st_ino),
+                      static_cast<unsigned long long>(sb.st_size), static_cast<unsigned long long>(sb.st_mtime));
+    std::ifstream in(cache);
+    std::string magic;
+    uint64_t size = 0;
+    if (in >> magic >> size && magic == "tapedeck-libc-scan-1" && size == patch_.libc_hi - patch_.libc_lo) {
+      uint64_t off = 0;
+      while (in >> off) patch_.jump_targets.insert(patch_.libc_lo + off);
+      return;
+    }
+  }
+
+  std::string code(patch_.libc_hi - patch_.libc_lo, '\0');
+  if (!read_tracee(tid, patch_.libc_lo, code.data(), code.size())) {
+    patch_.libc_lo = patch_.libc_hi = 0;
+    return;
+  }
+  struct SaveCache {
+    const std::string& file;
+    const PatchState& p;
+    ~SaveCache() {
+      if (file.empty() || !p.libc_lo) return;
+      std::error_code ec;
+      fs::create_directories(fs::path(file).parent_path(), ec);
+      std::string tmp = file + ".tmp" + std::to_string(getpid());
+      {
+        std::ofstream out(tmp, std::ios::trunc);
+        out << "tapedeck-libc-scan-1 " << (p.libc_hi - p.libc_lo) << "\n";
+        for (uint64_t a : p.jump_targets) out << (a - p.libc_lo) << "\n";
+      }
+      fs::rename(tmp, file, ec);
+    }
+  } save{cache, patch_};
+  const auto* b = reinterpret_cast<const uint8_t*>(code.data());
+  size_t n = code.size();
+  std::vector<uint8_t> is_site(n, 0);  // 1 at the syscall instruction of each candidate site
+  for (size_t i = 0; i + 7 <= n; ++i) {
+    if (b[i + 5] == 0x0f && b[i + 6] == 0x05 && b[i] == 0xb8) is_site[i + 5] = 1;
+  }
+  auto rel32 = [&](size_t at) {
+    int32_t v;
+    memcpy(&v, b + at, 4);
+    return static_cast<int64_t>(v);
+  };
+  auto note = [&](size_t from_end, int64_t rel) {
+    int64_t target = static_cast<int64_t>(from_end) + rel;
+    if (target >= 0 && static_cast<size_t>(target) < n && is_site[static_cast<size_t>(target)]) {
+      patch_.jump_targets.insert(patch_.libc_lo + static_cast<uint64_t>(target));
+    }
+  };
+  for (size_t i = 0; i + 2 <= n; ++i) {
+    uint8_t c = b[i];
+    if ((c == 0xe8 || c == 0xe9) && i + 5 <= n) note(i + 5, rel32(i + 1));                   // call/jmp rel32
+    if (c == 0xeb || (c >= 0x70 && c <= 0x7f) || (c >= 0xe0 && c <= 0xe3)) {                // jmp/jcc/loop rel8
+      note(i + 2, static_cast<int8_t>(b[i + 1]));
+    }
+    if (c == 0x0f && b[i + 1] >= 0x80 && b[i + 1] <= 0x8f && i + 6 <= n) note(i + 6, rel32(i + 2));  // jcc rel32
+  }
+}
+
+// After a traced system call made from libc's `mov $NR, %eax; syscall`
+// (bytes b8 NN NN NN NN 0f 05), replace those 7 bytes with a jump to a stub
+// that leads into the preload (td_hook_entry in preload/gadget.S). The next
+// time the program gets here, the call is recorded in process if it can be.
+// The instruction after the syscall is untouched, so code returning there is
+// unaffected. The new bytes go into the event, and replay writes them at the
+// same event.
+//
+// Never patched: sites some jump in libc may land on (scan_libc); sites where
+// any thread, or a signal frame on any thread's stack, would resume at the old
+// syscall instruction; calls the kernel is about to restart (they resume at
+// the syscall instruction); and calls that change the stack or never return
+// to the caller the normal way (clone, fork, exec, exit, sigreturn).
+void Recorder::maybe_patch(Thread& t, Event& e) {
+  static const bool disabled = env_flag("TAPEDECK_NO_PATCH");
+  if (disabled || !patch_.hook || !t.main_process || e.kind != EventKind::kSyscall || e.buffered || !e.returned) return;
+  uint64_t R = e.rip;  // after the syscall instruction
+  if (patch_.done.count(R)) return;
+  switch (e.nr) {
+    case SYS_clone: case SYS_fork: case SYS_vfork: case SYS_execve: case SYS_execveat:
+    case SYS_exit: case SYS_exit_group: case SYS_rt_sigreturn: case 1000: case 1001:
+#ifdef SYS_clone3
+    case SYS_clone3:
+#endif
+      patch_.done.insert(R);
+      return;
+  }
+  if (e.ret == -512 || e.ret == -513 || e.ret == -514 || e.ret == -516) return;  // ERESTART*: try next time
+  if (!patch_.scanned) scan_libc(t.tid);
+  if (R < patch_.libc_lo + 7 || R > patch_.libc_hi) {
+    patch_.done.insert(R);
+    return;
+  }
+  uint8_t site[7];
+  uint32_t nr32 = static_cast<uint32_t>(e.nr);
+  if (!read_tracee(t.tid, R - 7, site, sizeof site) || site[0] != 0xb8 || memcmp(site + 1, &nr32, 4) != 0 ||
+      site[5] != 0x0f || site[6] != 0x05 || patch_.jump_targets.count(R - 2)) {
+    patch_.done.insert(R);
+    return;
+  }
+  if (patch_.stub_used + 32 > patch_.stub_size) return;
+  // Nobody may be about to resume at the old syscall instruction.
+  for (auto& [tid, up] : threads_) {
+    Thread& u = *up;
+    if (!u.main_process || !u.seen_first_stop) continue;
+    uint64_t rip = 0, sp = u.last_sp;
+    if (u.tid != t.tid && u.state == TState::kInSyscall) {
+      rip = u.pending.rip;
+      if (rip == R) return;  // it may be restarted there
+    } else {
+      user_regs_struct r{};
+      if (!get_regs(u.tid, &r)) return;
+      rip = r.rip;
+      sp = r.rsp;
+    }
+    if (rip == R - 2) return;
+    // Signal frames hold where an interrupted thread resumes (R - 2 after a
+    // restartable call). Look for that value near the top of its stack.
+    if (sp) {
+      // 64 KB up from the stack pointer, in one read that stops at unmapped
+      // memory (process_vm_readv returns what it got before the hole).
+      static std::vector<char> stack(64 * 1024);
+      uint64_t from = sp & ~7ull;
+      iovec local{stack.data(), stack.size()};
+      iovec remote{reinterpret_cast<void*>(from), stack.size()};
+      ssize_t got = process_vm_readv(t.tid, &local, 1, &remote, 1, 0);
+      uint64_t want = R - 2;
+      for (ssize_t at = 0; at + 8 <= got; at += 8) {
+        if (memcmp(stack.data() + at, &want, 8) == 0) return;
+      }
+    }
+  }
+  uint64_t A = patch_.stub_area + patch_.stub_used;
+  int64_t to_hook = static_cast<int64_t>(patch_.hook) - static_cast<int64_t>(A + 20);
+  int64_t to_stub = static_cast<int64_t>(A) - static_cast<int64_t>(R - 7 + 5);
+  if (to_hook != static_cast<int32_t>(to_hook) || to_stub != static_cast<int32_t>(to_stub)) {
+    patch_.done.insert(R);
+    return;
+  }
+  // The stub: mov $NR, %eax; movabs $R, %r11; jmp td_hook_entry.
+  std::string stub(32, '\xcc');
+  stub[0] = '\xb8';
+  memcpy(&stub[1], &nr32, 4);
+  stub[5] = '\x49';
+  stub[6] = '\xbb';
+  memcpy(&stub[7], &R, 8);
+  stub[15] = '\xe9';
+  int32_t rel = static_cast<int32_t>(to_hook);
+  memcpy(&stub[16], &rel, 4);
+  // The site: jmp stub, then a 2-byte nop where the syscall was.
+  std::string patch(7, '\0');
+  patch[0] = '\xe9';
+  rel = static_cast<int32_t>(to_stub);
+  memcpy(&patch[1], &rel, 4);
+  patch[5] = '\x66';
+  patch[6] = '\x90';
+  TraceeMem mem;
+  if (!mem.open(t.tid) || !mem.write(A, stub.data(), stub.size()) || !mem.write(R - 7, patch.data(), patch.size())) {
+    patch_.done.insert(R);
+    return;
+  }
+  e.blobs.push_back({BlobTag::kPatch, A, stub});
+  e.blobs.push_back({BlobTag::kPatch, R - 7, patch});
+  patch_.stub_used += 32;
+  patch_.done.insert(R);
+  res_.patched_sites++;
 }
 
 bool Recorder::multi_threaded() const { return threads_.size() > 1; }
@@ -604,6 +857,7 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       // from before stays on, so the thread still runs freely between stops.
       t.buf_addr = 0;
       gadget_ret_ = 0;
+      if (t.main_process) patch_ = PatchState{};
       Event e;
       e.kind = EventKind::kExec;
       e.tid = static_cast<uint32_t>(t.tid);
@@ -643,6 +897,7 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       // a child process has a copy of its parent's, at the same address.
       c.seccomp_mode = t.seccomp_mode;
       if (event != PTRACE_EVENT_CLONE) c.buf_addr = t.buf_addr;
+      c.main_process = event == PTRACE_EVENT_CLONE && t.main_process;
       Event e;
       e.kind = EventKind::kThreadStart;
       e.tid = static_cast<uint32_t>(c.tid);
@@ -808,6 +1063,7 @@ void Recorder::save_meta(bool finished) {
     m.push_back({"events", std::to_string(res_.events)});
     m.push_back({"syscalls", std::to_string(res_.syscalls)});
     m.push_back({"syscalls_in_process", std::to_string(res_.buffered)});
+    m.push_back({"patched_libc_sites", std::to_string(res_.patched_sites)});
     m.push_back({"clock_reads", std::to_string(res_.clock_reads)});
     m.push_back({"signals", std::to_string(res_.signals)});
     m.push_back({"threads", std::to_string(res_.threads)});
@@ -835,7 +1091,7 @@ RecordResult Recorder::run() {
   // The preload goes into the program's environment (and so into the
   // recorded one, which replay uses), not into ours for longer than the launch.
   EnvOverride preload_env;
-  if (opt_.use_buffer && !getenv("TAPEDECK_NO_BUFFER")) {
+  if (opt_.use_buffer && !env_flag("TAPEDECK_NO_BUFFER")) {
     std::string lib = find_preload();
     if (!lib.empty()) {
       const char* cur = getenv("LD_PRELOAD");
@@ -874,6 +1130,7 @@ RecordResult Recorder::run() {
   }
   Thread& first = thread(main_pid_, /*enable_on_exec=*/true);
   first.seen_first_stop = true;
+  first.main_process = true;
   first.state = TState::kRunning;
   running_ = main_pid_;
   ptrace(PTRACE_SYSCALL, main_pid_, nullptr, nullptr);
@@ -898,12 +1155,15 @@ RecordResult Recorder::run() {
       }
       // Nobody runnable: every live thread waits in a system call, or none are left.
     }
+    double w0 = now_seconds();
     pid_t tid = waitpid(-1, &st, __WALL);
+    wait_seconds_ += now_seconds() - w0;
     if (tid < 0) {
       if (errno == EINTR) continue;
       if (errno == ECHILD) break;
       die("waitpid failed: %s", strerror(errno));
     }
+    stops_++;
     if (WIFEXITED(st) || WIFSIGNALED(st)) {
       on_exit(tid, st);
       if (tid == main_pid_) main_status = st;
@@ -968,6 +1228,10 @@ RecordResult Recorder::run() {
     resume(t, deliver);
   }
   res_.seconds = now_seconds() - t0;
+  if (env_flag("TAPEDECK_DEBUG_PRELOAD")) {
+    warn("%llu ptrace stops; %.1f ms waiting for the program, %.1f ms patching, %.1f ms saving mapped files",
+         static_cast<unsigned long long>(stops_), wait_seconds_ * 1000, patch_seconds_ * 1000, mapping_seconds_ * 1000);
+  }
   sigaction(SIGINT, &old_int, nullptr);
   sigaction(SIGQUIT, &old_quit, nullptr);
 

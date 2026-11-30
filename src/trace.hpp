@@ -20,7 +20,7 @@
 namespace td {
 
 inline constexpr char kTraceMagic[8] = {'T', 'A', 'P', 'E', 'D', 'E', 'C', 'K'};
-inline constexpr uint32_t kTraceVersion = 4;
+inline constexpr uint32_t kTraceVersion = 5;
 
 enum class EventKind : uint8_t {
   kExec = 1,         // the program image was replaced (execve succeeded)
@@ -45,6 +45,7 @@ enum class BlobTag : uint8_t {
   kMappedFile = 6,   // key = file offset, data = name of the saved copy under files/
   kRegs = 7,         // data = user_regs_struct at the moment of a signal
   kSigInfo = 8,      // data = the siginfo_t the signal carried
+  kPatch = 9,        // key = address, data = code tapedeck wrote there after this call (a patched libc site)
 };
 
 struct Blob {

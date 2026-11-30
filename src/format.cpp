@@ -76,11 +76,15 @@ std::string format_event(const Event& e) {
         std::string r = e.ret < 0 && e.ret > -4096 ? "-1 " + errno_name(static_cast<int>(-e.ret)) : std::to_string(e.ret);
         return s + " = " + r + "  (in process)";
       }
-      if (e.ret < 0 && e.ret > -4096) return s + " = -1 " + errno_name(static_cast<int>(-e.ret));
-      if (syscall_returns_address(e.nr)) {
-        return s + strprintf(" = 0x%llx", static_cast<unsigned long long>(e.ret));
+      if (e.ret < 0 && e.ret > -4096) {
+        s += " = -1 " + errno_name(static_cast<int>(-e.ret));
+      } else if (syscall_returns_address(e.nr)) {
+        s += strprintf(" = 0x%llx", static_cast<unsigned long long>(e.ret));
+      } else {
+        s += " = " + std::to_string(e.ret);
       }
-      return s + " = " + std::to_string(e.ret);
+      if (e.find_blob(BlobTag::kPatch)) s += "  (libc site rerouted to the preload)";
+      return s;
     }
     case EventKind::kRdtsc:
       if (e.rdtscp) {

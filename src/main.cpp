@@ -88,8 +88,12 @@ int cmd_record(int argc, char** argv) {
   RecordResult r = record(o);
   if (!r.started) return r.exit_code ? r.exit_code : 127;
   if (!o.quiet) {
-    std::string in_process =
-        r.buffered ? " (" + std::to_string(r.buffered) + " recorded inside the process)" : std::string();
+    std::string in_process;
+    if (r.buffered) {
+      in_process = " (" + std::to_string(r.buffered) + " recorded inside the process";
+      if (r.patched_sites) in_process += ", " + std::to_string(r.patched_sites) + " libc sites rerouted";
+      in_process += ")";
+    }
     fprintf(stderr,
             "\ntapedeck: recorded %llu events (%llu system calls%s, %llu clock reads, %llu signals)"
             " in %.3f s\n",

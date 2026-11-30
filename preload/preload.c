@@ -45,9 +45,13 @@
 #define TD_BUF_SIZE (1u << 20)
 #define TD_MAX_OUT (TD_BUF_SIZE / 4)  // larger results take the ordinary (traced) path
 
-__attribute__((visibility("hidden"))) extern long td_raw_syscall(long nr, long a0, long a1, long a2, long a3,
-                                                                 long a4, long a5);
-__attribute__((visibility("hidden"))) extern char td_raw_syscall_ret[];
+#define TD_HIDDEN __attribute__((visibility("hidden")))
+TD_HIDDEN extern long td_raw_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+TD_HIDDEN extern long td_raw_traced(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+TD_HIDDEN extern char td_raw_syscall_ret[];
+TD_HIDDEN extern char td_hook_entry[];
+TD_HIDDEN extern char td_stub_area[];
+TD_HIDDEN extern char td_stub_area_end[];
 
 // The buffer starts with this header; records follow it.
 struct td_header {
@@ -63,11 +67,15 @@ static TD_TLS unsigned char* td_buf;  // this thread's buffer
 static TD_TLS int td_depth;           // inside td_do (a signal handler may call in again)
 static int td_active;                 // the seccomp filter is installed
 
+// This thread's buffer, created and announced on first use. The announcement
+// also tells tapedeck where it may write the stubs for patched libc sites
+// and where they lead (gadget.S).
 static unsigned char* td_get_buf(void) {
   if (td_buf) return td_buf;
-  long p = syscall(SYS_mmap, 0, TD_BUF_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (p == -1) return NULL;
-  syscall(TD_REGISTER, p, (long)td_raw_syscall_ret);
+  long p = td_raw_traced(SYS_mmap, 0, TD_BUF_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if ((unsigned long)p > -4096UL) return NULL;
+  td_raw_traced(TD_REGISTER, p, (long)td_raw_syscall_ret, (long)td_stub_area, td_stub_area_end - td_stub_area,
+                (long)td_hook_entry, 0);
   td_buf = (unsigned char*)p;
   return td_buf;
 }
@@ -92,10 +100,9 @@ __attribute__((constructor)) static void td_init(void) {
   td_get_buf();  // announcing the buffer tells tapedeck the filter is on
 }
 
-static long td_traced(long nr, const long a[6]) {
-  long r = syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
-  return r == -1 ? -errno : r;
-}
+// The ordinary way: a call that stops for tapedeck. Returns the kernel's
+// value (negative errno on failure).
+static long td_traced(long nr, const long a[6]) { return td_raw_traced(nr, a[0], a[1], a[2], a[3], a[4], a[5]); }
 
 // Where the kernel wrote this call's results, given its outcome.
 static int td_outputs(long nr, const long a[6], long r, const void** p, size_t* n) {
@@ -137,6 +144,9 @@ static int td_outputs(long nr, const long a[6], long r, const void** p, size_t* 
       break;
     case SYS_fcntl:
       if (r == 0 && (a[1] == F_GETLK || a[1] == F_OFD_GETLK)) p[k] = (void*)a[2], n[k++] = sizeof(struct flock);
+      break;
+    case SYS_getdents64:
+      if (r > 0) p[k] = (void*)a[1], n[k++] = (size_t)r;
       break;
   }
   return k;
@@ -190,7 +200,7 @@ static long td_do(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
   }
   volatile struct td_header* h = (volatile struct td_header*)b;
   size_t worst = 8 * 8 + 4 + 2 * 12 + max_out + 4 + 2 * (8 + TD_MAX_STR);
-  if (sizeof(struct td_header) + h->used + worst > TD_BUF_SIZE) syscall(TD_FLUSH);
+  if (sizeof(struct td_header) + h->used + worst > TD_BUF_SIZE) td_raw_traced(TD_FLUSH, 0, 0, 0, 0, 0, 0);
 
   h->busy = 1;
   __asm__ volatile("" ::: "memory");
@@ -394,4 +404,31 @@ int open64(const char* path, int flags, ...) {
   mode_t mode = td_mode(flags, ap);
   va_end(ap);
   TD_RET(td_openat(AT_FDCWD, path, flags, mode));
+}
+
+// Patched libc system call sites land here (through td_hook_entry in
+// gadget.S), with libc's own calls: readdir's getdents64, closedir's close,
+// fdopendir's fcntl, and so on. Calls that never block are recorded in
+// process; every other call is made the ordinary way. Returns the kernel's
+// value, as the `syscall` instruction would have.
+TD_HIDDEN __attribute__((used)) long td_hook(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  switch (nr) {
+    case SYS_getdents64: return td_do(nr, a0, a1, a2, 0, 0, 0, (size_t)a2);
+    case SYS_newfstatat: return td_do(nr, a0, a1, a2, a3, 0, 0, sizeof(struct stat));
+    case SYS_fstat: return td_do(nr, a0, a1, 0, 0, 0, 0, sizeof(struct stat));
+    case SYS_statx: return td_do(nr, a0, a1, a2, a3, a4, 0, sizeof(struct statx));
+    case SYS_close:
+    case SYS_lseek: return td_do(nr, a0, a1, a2, 0, 0, 0, 0);
+    case SYS_fcntl: return td_fcntl((int)a0, (int)a1, a2);
+    case SYS_openat: return td_openat((int)a0, (const char*)a1, (int)a2, (mode_t)a3);
+    case SYS_readlink: return td_do(nr, a0, a1, a2, 0, 0, 0, (size_t)a2);
+    case SYS_readlinkat: return td_do(nr, a0, a1, a2, a3, 0, 0, (size_t)a3);
+    case SYS_getxattr:
+    case SYS_lgetxattr:
+    case SYS_fgetxattr: return td_do(nr, a0, a1, a2, a3, 0, 0, (size_t)a3);
+    case SYS_listxattr:
+    case SYS_llistxattr: return td_do(nr, a0, a1, a2, 0, 0, 0, (size_t)a2);
+    case SYS_clock_gettime: return td_do(nr, a0, a1, 0, 0, 0, 0, sizeof(struct timespec));
+    default: return td_raw_traced(nr, a0, a1, a2, a3, a4, a5);
+  }
 }

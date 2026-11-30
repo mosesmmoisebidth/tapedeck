@@ -145,6 +145,17 @@ if "$TD" dump "$T/r-ls" | grep -q 'statx(AT_FDCWD, ".*(in process)'; then
 else
   bad "ls: no calls recorded by the preload"
 fi
+# Calls glibc makes internally (readdir's getdents64) go through no function
+# the preload can replace. After the first one, tapedeck reroutes that libc
+# call site into the preload, so the rest are recorded in process too.
+mkdir -p "$T/tree"/{a,b,c,d,e}/{x,y,z} && touch "$T/tree"/{a,b,c,d,e}/{x,y,z}/f
+replay_same find find "$T/tree"
+if "$TD" dump "$T/r-find" | grep -q 'rerouted to the preload' &&
+   "$TD" dump "$T/r-find" | grep -q 'getdents64(.*(in process)'; then
+  ok "find: libc's own getdents64 call site rerouted, later calls recorded in process"
+else
+  bad "find: no rerouted libc site"
+fi
 export TAPEDECK_NO_BUFFER=1
 replay_same ls-unbuffered ls -la --time-style=+%s "$T/dir"
 unset TAPEDECK_NO_BUFFER

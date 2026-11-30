@@ -23,6 +23,7 @@ struct RecordResult {
   uint64_t events = 0;
   uint64_t syscalls = 0;
   uint64_t buffered = 0;  // of those, recorded inside the program by the preload
+  uint64_t patched_sites = 0;  // libc system call sites rerouted into the preload
   uint64_t clock_reads = 0;
   uint64_t signals = 0;
   uint64_t threads = 1;

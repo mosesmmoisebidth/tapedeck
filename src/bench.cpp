@@ -88,32 +88,39 @@ int cmd_bench(int argc, char** argv) {
     fprintf(stderr, "tapedeck bench: cannot run %s\n", prog[0].c_str());
     return 1;
   }
-  std::vector<double> native, recorded;
-  for (int r = 0; r < runs; ++r) native.push_back(run_native(prog));
-
+  // Native runs, recordings, and recordings without the preload (every
+  // system call stops) take turns, so all three see the same conditions.
+  std::vector<double> native, recorded, unbuffered;
   fs::path tmp = fs::temp_directory_path() / strprintf("tapedeck-bench-%d", getpid());
   RecordResult last;
   for (int r = 0; r < runs; ++r) {
-    RecordOptions o;
-    o.argv = prog;
-    o.trace_dir = (tmp / std::to_string(r)).string();
-    o.quiet = true;
-    o.child_output_to_null = true;
-    last = record(o);
-    recorded.push_back(last.seconds);
+    native.push_back(run_native(prog));
+    for (int k = 0; k < 2; ++k) {
+      int buffered = (k + r) % 2;  // alternate which goes first
+      RecordOptions o;
+      o.argv = prog;
+      o.trace_dir = (tmp / std::to_string(r)).string();
+      o.quiet = true;
+      o.child_output_to_null = true;
+      o.use_buffer = buffered != 0;
+      RecordResult res = record(o);
+      (buffered ? recorded : unbuffered).push_back(res.seconds);
+      if (buffered) last = res;
+    }
   }
   std::error_code ec;
   fs::remove_all(tmp, ec);
 
   double n = median(native);
   double rec = median(recorded);
+  double unb = median(unbuffered);
   printf("  native     %9.4f s   (median)\n", n);
   printf("  recorded   %9.4f s   (median)\n", rec);
-  printf("  overhead   %9.1fx\n\n", n > 0 ? rec / n : 0.0);
-  printf("  each recording: %llu events (%llu system calls, %llu clock reads), trace %s\n",
-         static_cast<unsigned long long>(last.events),
-         static_cast<unsigned long long>(last.syscalls),
-         static_cast<unsigned long long>(last.clock_reads), human_bytes(last.trace_bytes).c_str());
+  printf("  overhead   %9.1fx\n", n > 0 ? rec / n : 0.0);
+  printf("  without the preload (every system call stops): %.4f s, %.1fx\n\n", unb, n > 0 ? unb / n : 0.0);
+  printf("  each recording: %llu events (%llu system calls, %llu of them in process), trace %s\n",
+         static_cast<unsigned long long>(last.events), static_cast<unsigned long long>(last.syscalls),
+         static_cast<unsigned long long>(last.buffered), human_bytes(last.trace_bytes).c_str());
   printf("  ticks: %s\n", last.ticks ? "on" : "off (no exact hardware counter)");
   return 0;
 }

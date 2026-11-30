@@ -56,8 +56,7 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 Done: Phases 0 to 7, the first part of Phase 8 and tapedeck studio. Open items: child
 processes (fork), checkpoints inside multithreaded stretches (today going back there replays
 from the last single-threaded checkpoint), a thread exiting with pthread_exit while it is the
-process's first thread, buffering calls glibc makes internally (patching its syscall
-instructions at run time), and replaying buffered calls without a stop each.
+process's first thread, and replaying buffered calls without a stop each.
 
 ### tapedeck studio (done)
 A desktop debugger built with Dear ImGui (docking) on SDL2 and OpenGL 3, Zydis for
@@ -167,9 +166,34 @@ made again under `PTRACE_SYSCALL`. Before a checkpoint fork the thread is first 
 real exit stop. Replay of `ls -la /usr/bin` went from 1.05 s to 0.55 s, `find` from 5.6 s to
 2.9 s; `TAPEDECK_NO_SYSEMU=1` keeps the old path.
 
-**Next.** Patch the `syscall` instructions inside glibc at run time so its internal calls
-(`readdir`, `opendir`, `closedir`) are buffered too, and replay runs of buffered calls with no
-stop at all.
+**libc's own call sites (done).** Calls glibc makes internally go through no function a
+preload can replace, so the recorder patches libc at run time. After a traced call made from
+`mov $NR, %eax; syscall` (b8 NN NN NN NN 0f 05) in libc's code, it writes a 20-byte stub into
+an area the preload reserves (`mov $NR, %eax; movabs $RETURN, %r11; jmp td_hook_entry`) and
+replaces the 7 bytes with `jmp stub` plus a 2-byte nop. `td_hook_entry` (assembly) steps over
+the 128-byte red zone, saves the registers a `syscall` would preserve, aligns the stack and
+calls `td_hook` (C compiled with `-mgeneral-regs-only`, so vector registers need no saving),
+which records the call in process if it never blocks, else makes it through a second, traced
+`syscall` instruction. The instruction after the original syscall is untouched, so code that
+returns there is unaffected. A site is never patched if:
+- some direct jump or call in libc may land on its `syscall` (all of libc's code is scanned
+  as bytes, once per libc file; the result is cached under the trace root);
+- any thread is stopped at that `syscall`, blocked in the call there (a restart resumes at
+  the `syscall`), or has the address of that `syscall` in the top 64 KB of its stack (a
+  signal frame of an interrupted, restartable call);
+- the call just returned an ERESTART code;
+- the call is clone, fork, vfork, exec, exit or sigreturn.
+The patch bytes go into the event (blob `kPatch`, trace format 5) and replay writes them at
+the same event, after the call has been made. `find /usr/include`: 118x native when every
+call stops, 48x with the preload alone, 3.0x with patching; 44,098 of its 44,450 calls are
+recorded in process. `TAPEDECK_NO_PATCH=1` turns patching off.
+
+A signal or time slice landing in the middle of writing a record is held back while a
+hardware watchpoint on the record's busy flag lets the thread finish it at full speed (one
+stop, instead of single-stepping hundreds of instructions, during which a 1 ms timer signal
+would arrive and be lost).
+
+**Next.** Replay runs of buffered calls with no stop at all.
 
 ### Phase 9: release polish
 Static binaries, a `.deb`, an install script, docs, the demo GIF and a write-up.

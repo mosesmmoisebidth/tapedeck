@@ -175,7 +175,7 @@ struct ReplaySession::Impl {
   // PTRACE_SYSEMU, so the kernel stops at each call's entry and never makes
   // the call. We answer it right there; there is no exit stop. Calls that must
   // really happen are rewound and made again under PTRACE_SYSCALL.
-  bool use_sysemu = getenv("TAPEDECK_NO_SYSEMU") == nullptr;
+  bool use_sysemu = !env_flag("TAPEDECK_NO_SYSEMU");
   bool emu_entry = false;        // the current stop is a PTRACE_SYSEMU entry: the call will not run
   bool last_resume_emu = false;  // the last resume asked for PTRACE_SYSEMU(_SINGLESTEP)
   uint32_t cur_tid = 0;               // recorded id of the current thread
@@ -987,7 +987,7 @@ struct ReplaySession::Impl {
       if (!alive) return false;
       if (far && WSTOPSIG(s) == kTicksInterruptSignal) {
         mark_trap_stop();
-        if (getenv("TAPEDECK_DEBUG_SKID")) {
+        if (env_flag("TAPEDECK_DEBUG_SKID")) {
           fprintf(stderr, "skid: asked for %llu, landed at %llu (%+lld)\n",
                   static_cast<unsigned long long>(T - kSkidMargin), static_cast<unsigned long long>(ticks()),
                   static_cast<long long>(ticks()) - static_cast<long long>(T - kSkidMargin));
@@ -1213,6 +1213,15 @@ struct ReplaySession::Impl {
       return;
     }
     if (syscall_never_returns(e->nr)) return;
+    // The recorder rerouted this libc call site into the preload after the
+    // call: do the same, now that the call has been made (or rewound and made
+    // for real, which needs the original syscall instruction).
+    for (const Blob& b : e->blobs) {
+      if (b.tag == BlobTag::kPatch && !mem.write(b.key, b.data.data(), b.data.size())) {
+        diverge("cannot patch a libc system call site");
+        return;
+      }
+    }
     st.pending = idx;
     st.pending_mode = mode;
     st.pending_emulated = emulate;

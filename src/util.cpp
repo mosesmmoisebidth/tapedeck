@@ -72,6 +72,11 @@ double now_seconds() {
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+bool env_flag(const char* name) {
+  const char* v = getenv(name);
+  return v && *v && strcmp(v, "0") != 0;
+}
+
 bool read_tracee(pid_t tid, uint64_t addr, void* buf, size_t len) {
   if (len == 0) return true;
   iovec local{buf, len};

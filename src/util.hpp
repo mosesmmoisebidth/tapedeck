@@ -25,6 +25,9 @@ std::string read_text_file(const std::string& path);
 // Monotonic clock in seconds.
 double now_seconds();
 
+// An on/off switch in the environment: on if set to anything but "" or "0".
+bool env_flag(const char* name);
+
 // Reads `len` bytes of tracee memory at `addr`. False if any byte is unreadable.
 bool read_tracee(pid_t tid, uint64_t addr, void* buf, size_t len);
 

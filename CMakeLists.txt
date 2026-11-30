@@ -53,7 +53,9 @@ set_target_properties(tapedeck_preload PROPERTIES
   OUTPUT_NAME tapedeck_preload
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
   C_VISIBILITY_PRESET default)
-target_compile_options(tapedeck_preload PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -Wall -Wextra -fno-builtin>)
+# No SSE/AVX registers in its code: td_hook runs in the middle of libc
+# functions that may keep vector values live across a system call.
+target_compile_options(tapedeck_preload PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -Wall -Wextra -fno-builtin -mgeneral-regs-only>)
 target_link_options(tapedeck_preload PRIVATE -Wl,-z,now)
 add_dependencies(tapedeck tapedeck_preload)
 

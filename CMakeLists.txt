@@ -61,7 +61,7 @@ add_dependencies(tapedeck tapedeck_preload)
 
 # Small programs the tests record.
 enable_testing()
-foreach(prog hello rdtsc files loop random clock pid crash alarm watch spawn)
+foreach(prog hello rdtsc files loop random clock pid crash alarm watch spawn childsig)
   add_executable(td_test_${prog} tests/programs/${prog}.c)
   set_target_properties(td_test_${prog} PROPERTIES
     OUTPUT_NAME ${prog}

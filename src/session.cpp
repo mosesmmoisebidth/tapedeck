@@ -288,9 +288,31 @@ struct ReplaySession::Impl {
     return true;
   }
 
+  // Hands the CPU to the thread of the next event. Exits of parked threads
+  // that were killed meanwhile (by a SIGKILL the replay sent for real) come
+  // first: those threads are reaped, not run.
+  bool switch_to_next() {
+    for (;;) {
+      const Event* next = peek();
+      if (!next) return true;
+      if (next->kind == EventKind::kExit && next->tid != cur_tid && parked.count(next->tid)) {
+        if (!reap_parked(next->tid)) return false;
+        st.pos++;
+        continue;
+      }
+      return switch_to(next->tid);
+    }
+  }
+
   // The current thread has ended: the thread of the next event takes over.
   bool drop_current_and_switch() {
     counter = TicksCounter();
+    for (;;) {
+      const Event* k = peek();
+      if (!k || k->kind != EventKind::kExit || !parked.count(k->tid)) break;
+      if (!reap_parked(k->tid)) return false;
+      st.pos++;
+    }
     const Event* e = peek();
     if (!e || parked.empty()) return true;
     auto it = parked.find(e->tid);
@@ -448,6 +470,28 @@ struct ReplaySession::Impl {
         }
       }
     }
+    // The recorded process of every recorded thread (a process's id is its
+    // first thread's).
+    std::map<uint32_t, uint32_t> rec_proc{{rec_pid, rec_pid}};
+    for (const Event& x : ev) {
+      if (x.kind == EventKind::kThreadStart) {
+        rec_proc[x.tid] = x.new_process ? x.tid : (rec_proc.count(x.parent_tid) ? rec_proc[x.parent_tid] : x.parent_tid);
+      }
+    }
+    // Signals the replay causes by itself: faults, and signals some thread of
+    // the program sent with kill/tgkill/tkill (replayed for real, so the
+    // target gets them from the kernel, as in the recording).
+    auto sent_to = [&](const Event& k, uint32_t tid, int signo) {
+      if (k.kind != EventKind::kSyscall || k.buffered) return false;
+      auto lo = [](uint64_t v) { return static_cast<uint32_t>(v); };
+      if (k.nr == SYS_tgkill) return lo(k.args[1]) == tid && static_cast<int>(k.args[2]) == signo;
+      if (k.nr == SYS_tkill) return lo(k.args[0]) == tid && static_cast<int>(k.args[1]) == signo;
+      if (k.nr == SYS_kill) {
+        uint32_t proc = rec_proc.count(tid) ? rec_proc[tid] : tid;
+        return lo(k.args[0]) == proc && static_cast<int>(k.args[1]) == signo;
+      }
+      return false;
+    };
     natural.assign(ev.size(), false);
     for (size_t i = 0; i < ev.size(); ++i) {
       const Event& x = ev[i];
@@ -461,7 +505,20 @@ struct ReplaySession::Impl {
         self = is_self_signal_call(ev[j], rec_pid, s);
         break;
       }
-      natural[i] = fault || self;
+      // Sent by another thread or process: the latest such kill since this
+      // thread last received that signal.
+      bool sent = false;
+      if (x.si_code <= 0) {
+        for (size_t j = i, n = 0; j-- > 0 && n < 100000; ++n) {
+          const Event& k = ev[j];
+          if (k.kind == EventKind::kSignal && k.tid == x.tid && k.signo == s) break;
+          if (sent_to(k, x.tid, s)) {
+            sent = k.tid != x.tid;
+            break;
+          }
+        }
+      }
+      natural[i] = fault || self || sent;
     }
 
     int argc = atoi(meta["argc"].c_str());
@@ -666,8 +723,7 @@ struct ReplaySession::Impl {
         }
         preload_flush(st.pos);
         st.pos++;
-        const Event* next = peek();
-        if (next && !switch_to(next->tid)) return;
+        if (!switch_to_next()) return;
         handle();  // the next thread may have a stop of its own to process
         return;
       }
@@ -777,13 +833,19 @@ struct ReplaySession::Impl {
       handle_all();
       if (diverged || exited) return false;
       const Event* e = peek();
+      // Another thread or process ends here: killed while parked (SIGKILL
+      // from the current thread, made for real).
+      if (e && e->kind == EventKind::kExit && e->tid != cur_tid && parked.count(e->tid)) {
+        if (!reap_parked(e->tid)) return false;
+        st.pos++;
+        continue;
+      }
       // This thread's vfork returned its child; in the recording it waited
       // here until the child exec'd or exited. The child runs next.
       if (e && e->kind == EventKind::kSwitch && e->tid == cur_tid && e->switch_reason == kSwitchVfork &&
           stop == StopKind::kSyscallExit && st.pending == kNoEvent) {
         st.pos++;
-        const Event* next = peek();
-        if (next && !switch_to(next->tid)) return false;
+        if (!switch_to_next()) return false;
         continue;
       }
       // The recording preempted this thread somewhere ahead: run it to exactly
@@ -803,8 +865,7 @@ struct ReplaySession::Impl {
         }
         preload_flush(st.pos);
         st.pos++;
-        const Event* next = peek();
-        if (next && !switch_to(next->tid)) return false;
+        if (!switch_to_next()) return false;
         continue;
       }
       break;
@@ -812,8 +873,12 @@ struct ReplaySession::Impl {
     if (deliver == 0 && st.inject_pending == 0 && st.launched &&
         (stop == StopKind::kSyscallExit || stop == StopKind::kSignal || stop == StopKind::kNone)) {
       bool interrupted = false;
+      uint32_t was = cur_tid;
       deliver = async_signal_now(mode, hits, &interrupted, bp_stop);
       if (interrupted) return false;
+      // The signal ended a child process: the next thread may have stops of
+      // its own to process first.
+      if (cur_tid != was && !diverged && !exited) return prepare(mode, hits, bp_stop);
     }
     return !diverged && !exited;
   }
@@ -1162,7 +1227,7 @@ struct ReplaySession::Impl {
     preload_flush(st.pos);
     st.pos++;
     stats.signals++;
-    return e->signo;
+    return deliver_or_die(e->signo);
   }
 
   // ------------------------------------------------------ replay logic
@@ -1466,7 +1531,7 @@ struct ReplaySession::Impl {
       preload_flush(st.pos);
       st.pos++;
       stats.signals++;
-      return sig;
+      return deliver_or_die(sig);
     }
     if (sig == kTicksInterruptSignal && si.si_code > 0 && si.si_code <= 6) return 0;  // stray interrupt
     user_regs_struct r{};
@@ -1516,7 +1581,7 @@ struct ReplaySession::Impl {
     preload_flush(st.pos);
     st.pos++;
     stats.signals++;
-    return sig;
+    return deliver_or_die(sig);
   }
 
   void on_exit(int status) {
@@ -1546,6 +1611,67 @@ struct ReplaySession::Impl {
       got.wait_status = status;
       diverge("the program " + format_event(got) + ", the recording " + format_event(*e));
     }
+  }
+
+  // Just after consuming a signal for the current thread: if the recording
+  // has this thread's child process die of it right here, deliver it, reap
+  // the process's threads, consume their exits and hand over to the thread of
+  // the next event (the replay goes on: only the first process's end ends
+  // it). Returns the signal to deliver when resuming: `sig`, or after a hand
+  // over, the next thread's own.
+  int deliver_or_die(int sig) {
+    if (cur_proc == leader) return sig;
+    const Event* x = peek();
+    if (!x || x->kind != EventKind::kExit || !WIFSIGNALED(x->wait_status) || WTERMSIG(x->wait_status) != sig) {
+      return sig;
+    }
+    std::vector<std::pair<uint32_t, pid_t>> dying{{cur_tid, pid}};
+    for (const auto& [rec, p] : parked) {
+      if (p.proc == cur_proc) dying.push_back({rec, p.pid});
+    }
+    std::set<uint32_t> recs;
+    for (const auto& d : dying) recs.insert(d.first);
+    if (!recs.count(x->tid)) return sig;
+    if (ptrace(PTRACE_CONT, pid, nullptr, reinterpret_cast<void*>(static_cast<long>(sig))) != 0) {
+      diverge(strprintf("cannot deliver %s: %s", signal_name(sig).c_str(), strerror(errno)));
+      return 0;
+    }
+    for (const auto& [rec, t] : dying) {
+      int s = 0;
+      while (waitpid(t, &s, __WALL) == t && !(WIFEXITED(s) || WIFSIGNALED(s))) {
+        ptrace(PTRACE_CONT, t, nullptr, nullptr);
+      }
+    }
+    while (const Event* y = peek()) {
+      if (y->kind != EventKind::kExit || !recs.count(y->tid)) break;
+      st.pos++;
+    }
+    for (const auto& d : dying) {
+      if (d.first != cur_tid) parked.erase(d.first);
+    }
+    drop_current_and_switch();
+    return deliver;
+  }
+
+  // The recording has a parked thread end here (killed by another thread or
+  // process, which the replay did for real): it must be dead or dying.
+  bool reap_parked(uint32_t rec) {
+    auto it = parked.find(rec);
+    if (it == parked.end()) return false;
+    pid_t t = it->second.pid;
+    for (int i = 0; i < 2000; ++i) {
+      int s = 0;
+      pid_t w = waitpid(t, &s, __WALL | WNOHANG);
+      if (w == t && (WIFEXITED(s) || WIFSIGNALED(s))) {
+        parked.erase(it);
+        return true;
+      }
+      if (w == t && WIFSTOPPED(s)) ptrace(PTRACE_CONT, t, nullptr, nullptr);
+      if (w < 0) break;
+      usleep(1000);
+    }
+    diverge(strprintf("the recording has thread %u ending here, but it is still running", rec));
+    return false;
   }
 
   // Event `idx` is where the recorder emptied a preload buffer: do the same.
@@ -1896,7 +2022,12 @@ struct ReplaySession::Impl {
             set_siginfo(*e);
             st.pos++;
             stats.signals++;
-            deliver = e->signo;
+            uint32_t was_tid = cur_tid;
+            deliver = deliver_or_die(e->signo);
+            if (cur_tid != was_tid) {  // it ended a child process: that is the step
+              handle_all();
+              return diverged || exited ? finish() : done;
+            }
           }
         }
       }

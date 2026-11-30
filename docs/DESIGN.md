@@ -86,6 +86,16 @@ runs forward to the exact moment (branch count plus registers, as above). On top
 "Who wrote this value?" in the studio is a watchpoint plus reverse-continue: about 10 ms from
 the end of the demo recording.
 
+**Several threads and processes.** fork copies only the thread that calls it, so a checkpoint
+is a frozen copy of each process plus, for every other thread, what it takes to recreate it:
+registers (TLS base included), signal mask, branch count, robust futex list and the address
+the kernel clears when the thread ends (`pthread_join` waits on it). Restoring forks each copy
+again and recreates the other threads by injecting `clone` calls, then puts that state back. A
+thread parked at a call it has yet to make is put back at an identical entry stop. Replay
+makes child processes with exit signal 0, so the kernel never sends the program a SIGCHLD of
+its own (the recorded one is delivered at its moment), and a restored copy runs exactly like
+the original.
+
 ## 5. Recording faster: the preload library
 
 A ptrace stop costs tens of microseconds and a traced call costs two of them, so a program
@@ -126,6 +136,16 @@ after the stop.
 
 Result: `find /usr/include` records at 118x native with every call stopping, 3.0x with the
 library.
+
+**Replaying them with no stop either.** While a thread runs freely in replay, its preload's
+untraced `syscall` becomes a 2-byte jump to `td_replay_stub` (assembly, in the same file), and
+tapedeck writes the thread's next recorded answers into its buffer. The stub copies each
+answer's bytes with `rep movsb`, sets the result and returns, with no conditional branch (so
+the branch count stays exact); it leaves `rcx` and `r11` as a `syscall` would, and both paths
+store the same words below the stack pointer, so registers and memory are identical. Each
+answer says where to go next: the next answer, or a stop pad for the first call not fed, from
+which tapedeck puts the thread back before the `syscall`. At the next stop it reads the feed
+cursor to count the answers taken. Replay of `find /usr/include` takes 0.11 s instead of 4 s.
 
 ## 6. Threads
 
@@ -174,7 +194,7 @@ replay must match the recording event for event, with branch counts checked at e
 
 ## Limits
 
-Checkpoints are taken while the program is a single thread in a single process, so going
-backwards inside a multithreaded stretch, or while child processes run, replays from the last
-checkpoint before them. A child process killed by a signal is not handled in replay yet.
-Programs that install their own seccomp filters may need `--no-buffer`.
+No checkpoint is taken while a vfork child still shares its parent's memory or a signal is
+pending, so going backwards there replays from the last checkpoint before. Calls that may
+block (reads and writes on pipes and sockets) still stop for tapedeck. Programs that install
+their own seccomp filters may need `--no-buffer`.

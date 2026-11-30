@@ -26,12 +26,67 @@ td_raw_syscall:
         mov     r10, r8             /* a3 */
         mov     r8, r9              /* a4 */
         mov     r9, [rsp + 8]       /* a5, passed on the stack */
-        syscall
+        .globl  td_raw_syscall_insn
+        .hidden td_raw_syscall_insn
+td_raw_syscall_insn:
+        syscall                     /* in replay: jmp td_replay_stub, while answers are fed */
         .globl  td_raw_syscall_ret
         .hidden td_raw_syscall_ret
 td_raw_syscall_ret:
+        /* Below the stack pointer the replay stub leaves r11 (the flags), rdi
+           and rsi; leave the same bytes here, so memory is identical. */
+        mov     [rsp - 8], r11
+        mov     [rsp - 16], rdi
+        mov     [rsp - 24], rsi
         ret
         .size   td_raw_syscall, . - td_raw_syscall
+
+/*
+ * td_replay_stub: replay only. While tapedeck feeds recorded answers, it
+ * turns the `syscall` above into a jump here, and each buffered call is
+ * answered without a ptrace stop. The thread's buffer holds a cursor to the
+ * next answer record:
+ *
+ *   [0] result  [8] dst1 [16] len1  [24] dst2 [32] len2  [40] next record
+ *   [48] where to go next, then the len1 + len2 bytes the kernel wrote
+ *
+ * There are no conditional branches, so the program's branch count stays
+ * exactly as recorded, and registers end as a `syscall` leaves them: rax the
+ * result, rcx the address after the syscall, r11 the flags, all others kept.
+ * "Where to go next" is td_raw_syscall_ret, or td_replay_stop for the call
+ * that is not fed: tapedeck then puts the thread back before the `syscall`.
+ */
+        .globl  td_replay_stop
+        .hidden td_replay_stop
+td_replay_stop:
+        int3
+        .globl  td_replay_stub
+        .hidden td_replay_stub
+        .type   td_replay_stub, @function
+td_replay_stub:
+        pushfq                      /* flags to [rsp - 8], as the syscall path stores r11 */
+        pop     r11
+        mov     [rsp - 16], rdi
+        mov     [rsp - 24], rsi
+        mov     rax, QWORD PTR td_buf@GOTTPOFF[rip]
+        mov     rax, QWORD PTR fs:[rax]     /* this thread's buffer */
+        mov     r11, [rax + 16]             /* the answer record */
+        mov     rdi, [r11 + 8]
+        lea     rsi, [r11 + 56]
+        mov     rcx, [r11 + 16]
+        rep movsb                           /* bytes for the first output (maybe none) */
+        mov     rdi, [r11 + 24]
+        mov     rcx, [r11 + 32]
+        rep movsb                           /* the second */
+        mov     rcx, [r11 + 40]
+        mov     [rax + 16], rcx             /* advance the cursor */
+        mov     rax, [r11]                  /* the result */
+        mov     rcx, [r11 + 48]             /* where to go: rcx = td_raw_syscall_ret, as after a syscall */
+        mov     rdi, [rsp - 16]
+        mov     rsi, [rsp - 24]
+        mov     r11, [rsp - 8]
+        jmp     rcx
+        .size   td_replay_stub, . - td_replay_stub
 
 /*
  *   long td_raw_traced(long nr, long a0, long a1, long a2, long a3, long a4, long a5);

@@ -146,7 +146,7 @@ struct PatchState {
   std::set<uint64_t> done;            // sites (address after the syscall) patched or refused
 };
 
-constexpr uint64_t kBufHeader = 16;  // the preload's struct td_header
+constexpr uint64_t kBufHeader = 24;  // the preload's struct td_header
 
 // System calls that can wait for another thread (or the outside world). A
 // thread entering one gives up the CPU, or the others could never wake it.

@@ -183,6 +183,26 @@ export TAPEDECK_NO_BUFFER=1
 replay_same ls-unbuffered ls -la --time-style=+%s "$T/dir"
 unset TAPEDECK_NO_BUFFER
 "$TD" dump "$T/r-ls-unbuffered" | grep -q "(in process)" && bad "TAPEDECK_NO_BUFFER still buffered calls"
+# Replay hands buffered calls their answers with no stop (td_replay_stub). With
+# that off (one stop per call) the result must be the same, and a jump into
+# the middle of a run of buffered calls must land identically both ways.
+if TAPEDECK_NO_FEED=1 "$TD" replay "$T/r-ls" 2>&1 > /dev/null | grep -q "replay matched the recording"; then
+  ok "replay with a stop per buffered call (TAPEDECK_NO_FEED) matches too"
+else
+  bad "replay with TAPEDECK_NO_FEED"
+fi
+if grep -q "fast mode" "$T/env.txt"; then
+  mid=$("$TD" dump "$T/r-find" | awk '$1 ~ /^[0-9]+$/ && /in process/ {print $1}' | sed -n '6p')
+  "$TD" script "$T/r-find" "event=$mid" restart "event=$mid" > "$T/feed.txt" 2>&1
+  a=$(grep '^event=' "$T/feed.txt" | sed -n '1p' | sed 's/  (.*ms)$//')
+  b=$(TAPEDECK_NO_FEED=1 "$TD" script "$T/r-find" "event=$mid" 2>&1 | grep '^event=' | sed 's/  (.*ms)$//')
+  c=$(grep '^event=' "$T/feed.txt" | sed -n '2p' | sed 's/  (.*ms)$//')  # after a restart
+  if [ -n "$mid" ] && [ "$a" = "$b" ] && [ "$a" = "$c" ] && ! grep -q DIVERGED "$T/feed.txt"; then
+    ok "a jump into a run of buffered calls lands on the same moment with and without feeding"
+  else
+    bad "jump into buffered calls: '$a' '$b' '$c'"; cat "$T/feed.txt"
+  fi
+fi
 # Replay answers each emulated call with one stop (PTRACE_SYSEMU). The older
 # two-stop path (TAPEDECK_NO_SYSEMU=1) must give the same result.
 if TAPEDECK_NO_SYSEMU=1 "$TD" replay "$T/r-ls" 2>&1 > /dev/null | grep -q "replay matched the recording"; then

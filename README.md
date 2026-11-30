@@ -129,7 +129,12 @@ stack shows the parser in `main()` that accepted a line with no ask price. See
 - Programs that start child processes replay too, each child with its own memory: a shell
   pipeline (`echo hi | tr a-z A-Z`), a `$(...)` subshell, Python's `subprocess.run` and
   `os.posix_spawn` (whose `clone(CLONE_VFORK)` keeps the parent waiting inside the call
-  until the child execs). 10 replays in a row of each match event for event.
+  until the child execs). 10 replays in a row of each match event for event. Children that
+  crash or are killed with SIGTERM or SIGKILL replay too.
+- Going backwards works while several threads or processes run: twelve random jumps per
+  program land exactly where fresh forward-only sessions do, and stepping forwards then
+  backwards visits the same moments, across thread switches, vfork and children killed by
+  signals. A reverse step in the multithreaded test takes about 40 ms.
 - A watchpoint on a variable written 20 times stops on the same 20 writes going backwards
   from the end, each at the identical moment. 300 steps forward then 300 reverse-steps across
   system calls visit the same moments.
@@ -224,9 +229,10 @@ program instead, by `libtapedeck_preload.so`:
   no jump in libc lands on that `syscall`, and that no thread or saved signal frame would
   resume there.
 
-Replay is still checked at every event, and runs under `PTRACE_SYSEMU`, so each call answered
-from the trace costs one stop instead of two (replay of the `ls` above: 1.05 s before, 0.55 s
-now). The library costs a few milliseconds at startup, which shows on the short programs at
+Replay is still checked at every event. It runs under `PTRACE_SYSEMU`, so each call answered
+from the trace costs one stop instead of two, and the buffered calls cost none: a branch-free
+assembly stub hands the program their recorded answers (replay of the `find` above: 4.0 s
+with a stop per call, 0.11 s now). The library costs a few milliseconds at startup, which shows on the short programs at
 the bottom of the table.
 
 ## License

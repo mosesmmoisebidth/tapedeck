@@ -20,7 +20,7 @@
 namespace td {
 
 inline constexpr char kTraceMagic[8] = {'T', 'A', 'P', 'E', 'D', 'E', 'C', 'K'};
-inline constexpr uint32_t kTraceVersion = 6;
+inline constexpr uint32_t kTraceVersion = 7;
 
 enum class EventKind : uint8_t {
   kExec = 1,         // the program image was replaced (execve succeeded)

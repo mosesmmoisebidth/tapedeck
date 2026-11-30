@@ -52,30 +52,34 @@ TD_HIDDEN extern char td_raw_syscall_ret[];
 TD_HIDDEN extern char td_hook_entry[];
 TD_HIDDEN extern char td_stub_area[];
 TD_HIDDEN extern char td_stub_area_end[];
+TD_HIDDEN extern char td_replay_stub[];
 
-// The buffer starts with this header; records follow it.
+// The buffer starts with this header; records follow it. A second
+// TD_BUF_SIZE after the records is where tapedeck puts recorded answers
+// during replay (td_replay_stub in gadget.S); the recording never touches it.
 struct td_header {
   uint32_t count;  // records in the buffer
   uint32_t used;   // bytes of records after the header
   uint32_t busy;   // 1 from the call until its record is complete; tapedeck
                    // lets the thread finish the record before it stops it
   uint32_t pad;
+  uint64_t feed;   // replay only: the next answer for td_replay_stub
 };
 
 #define TD_TLS __thread __attribute__((tls_model("initial-exec")))
-static TD_TLS unsigned char* td_buf;  // this thread's buffer
-static TD_TLS int td_depth;           // inside td_do (a signal handler may call in again)
-static int td_active;                 // the seccomp filter is installed
+TD_HIDDEN TD_TLS unsigned char* td_buf;  // this thread's buffer (gadget.S reads it too)
+static TD_TLS int td_depth;              // inside td_do (a signal handler may call in again)
+static int td_active;                    // the seccomp filter is installed
 
 // This thread's buffer, created and announced on first use. The announcement
-// also tells tapedeck where it may write the stubs for patched libc sites
-// and where they lead (gadget.S).
+// also tells tapedeck where it may write the stubs for patched libc sites,
+// where they lead, and where the replay stub is (gadget.S).
 static unsigned char* td_get_buf(void) {
   if (td_buf) return td_buf;
-  long p = td_raw_traced(SYS_mmap, 0, TD_BUF_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  long p = td_raw_traced(SYS_mmap, 0, 2 * TD_BUF_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if ((unsigned long)p > -4096UL) return NULL;
   td_raw_traced(TD_REGISTER, p, (long)td_raw_syscall_ret, (long)td_stub_area, td_stub_area_end - td_stub_area,
-                (long)td_hook_entry, 0);
+                (long)td_hook_entry, (long)td_replay_stub);
   td_buf = (unsigned char*)p;
   return td_buf;
 }

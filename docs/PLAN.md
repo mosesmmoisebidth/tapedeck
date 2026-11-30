@@ -53,11 +53,29 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 
 ## Phases
 
-Done: Phases 0 to 7, most of Phase 8, child processes, and tapedeck studio. Open items:
-checkpoints while there are several threads or processes (today going back there replays
-from the last checkpoint before them), a child process killed by a signal, a thread exiting
-with pthread_exit while it is the process's first thread, and replaying buffered calls
-without a stop each.
+Done: Phases 0 to 7, Phase 8, child processes (including ones killed by signals),
+checkpoints with several threads and processes, and tapedeck studio. Open items: a thread
+exiting with pthread_exit while it is the process's first thread, and buffered calls that
+block (read/write on pipes still stop for tapedeck).
+
+### Checkpoints with several threads and processes (done)
+A checkpoint is a frozen copy (fork) of each process, plus what it takes to recreate every
+thread fork does not copy: registers (TLS base included), signal mask, branch count, robust
+futex list, and the address the kernel clears when the thread ends. Restoring forks each copy
+again and recreates the other threads with injected `clone` calls. A thread parked at a call
+it has yet to make is put back at an identical entry stop (it makes the call again with all
+signals blocked for that moment). Replay makes child processes with exit signal 0, so the
+kernel never sends the program a SIGCHLD of its own; restored copies, which are not the
+program's children, run exactly the same way. Reverse steps in the multithreaded test: 830 ms
+before, about 40 ms now.
+
+Verifying it found and fixed several older stepping bugs: a step out of a fork or exec event
+now completes the call; a step applies a thread switch due there; a step that switches threads
+lands at the next thread's stop as it is; a jump to an event whose stop arrives with a switch
+stops there; reverse steps fast-forward only to events with a stop of their own. Checks: twelve
+random jumps per program land exactly where fresh forward-only sessions do, and 20 to 30 steps
+forward then back visit the same moments from many starting points, across threads, vfork and
+children killed by signals.
 
 ### Child processes (done)
 The recorder schedules child processes like threads, one at a time. A vfork (`posix_spawn`,
@@ -209,7 +227,19 @@ hardware watchpoint on the record's busy flag lets the thread finish it at full 
 stop, instead of single-stepping hundreds of instructions, during which a 1 ms timer signal
 would arrive and be lost).
 
-**Next.** Replay runs of buffered calls with no stop at all.
+**Replaying buffered calls with no stop (done).** In replay, the preload's untraced `syscall`
+becomes a 2-byte jump to `td_replay_stub` (preload/gadget.S) while the thread runs freely.
+tapedeck writes the recorded answers into the second half of the thread's buffer; the stub
+copies each answer's bytes with `rep movsb`, sets the result and returns, with no conditional
+branch, so the branch count is exactly the recorded one; registers end as a `syscall` leaves
+them and both paths store the same words below the stack pointer, so memory is identical too.
+Each answer names where to go next: the next answer, or a stop pad (`int3`) for the first call
+not fed, after which tapedeck puts the thread back before the `syscall` and lets it stop the
+ordinary way. That is how a jump or a reverse step stops exactly at a buffered call, and how a
+program making a call the recording does not have is still caught. At each stop tapedeck reads
+the feed cursor to count the answers taken. Feeding is off while watchpoints are set (the stub
+writes the program's memory in user mode). Replay of `find /usr/include`: 4.0 s before,
+0.11 s now; `ls -la /usr/bin`: 0.91 s to 0.16 s. `TAPEDECK_NO_FEED=1` turns it off.
 
 ### Phase 9: release polish
 Static binaries, a `.deb`, an install script, docs, the demo GIF and a write-up.

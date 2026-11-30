@@ -38,6 +38,8 @@ enum class BlobTag : uint8_t {
   kMemWrite = 4,     // key = address, data = bytes the kernel wrote there
   kAtRandom = 5,     // key = address, data = the 16 AT_RANDOM bytes the kernel gave the program
   kMappedFile = 6,   // key = file offset, data = name of the saved copy under files/
+  kRegs = 7,         // data = user_regs_struct at the moment of a signal
+  kSigInfo = 8,      // data = the siginfo_t the signal carried
 };
 
 struct Blob {

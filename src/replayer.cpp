@@ -15,6 +15,10 @@
 //     really performed. File mappings become anonymous mappings at the
 //     recorded address, filled from the copy saved in the trace.
 //   - Every rdtsc faults again and gets the recorded value.
+//   - Signals the program causes itself (a fault, raise()) happen again on
+//     their own. Every other signal (a timer, Ctrl-C) is delivered by us at
+//     exactly the recorded moment: same branch count, same address, same
+//     registers. See advance_to().
 #include "replayer.hpp"
 
 #include <elf.h>
@@ -32,7 +36,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <sstream>
 #include <vector>
 
 #include "format.hpp"
@@ -50,6 +53,28 @@ namespace {
 
 constexpr size_t kNone = SIZE_MAX;
 
+// How far before a target the counter interrupt is set. The interrupt can
+// land a little late ("skid"); the rest of the way is done with a breakpoint.
+constexpr uint64_t kSkidMargin = 250;
+
+enum class StopKind { kSyscallEntry, kSyscallExit, kSignalDelivery, kPtraceEvent };
+
+bool regs_match(const user_regs_struct& a, const user_regs_struct& b) {
+  constexpr unsigned long long kFlagsMask = ~0x10100ull;  // ignore TF and RF
+  return a.rip == b.rip && a.rsp == b.rsp && a.rbp == b.rbp && a.rax == b.rax && a.rbx == b.rbx &&
+         a.rcx == b.rcx && a.rdx == b.rdx && a.rsi == b.rsi && a.rdi == b.rdi && a.r8 == b.r8 &&
+         a.r9 == b.r9 && a.r10 == b.r10 && a.r11 == b.r11 && a.r12 == b.r12 && a.r13 == b.r13 &&
+         a.r14 == b.r14 && a.r15 == b.r15 && (a.eflags & kFlagsMask) == (b.eflags & kFlagsMask);
+}
+
+bool is_self_signal_call(const Event& e, uint32_t pid, int signo) {
+  if (e.kind != EventKind::kSyscall) return false;
+  auto lo = [](uint64_t v) { return static_cast<uint32_t>(v); };
+  if (e.nr == SYS_tgkill) return lo(e.args[0]) == pid && static_cast<int>(e.args[2]) == signo;
+  if (e.nr == SYS_kill || e.nr == SYS_tkill) return lo(e.args[0]) == pid && static_cast<int>(e.args[1]) == signo;
+  return false;
+}
+
 class Replayer {
  public:
   explicit Replayer(const ReplayOptions& o) : opt_(o) {}
@@ -65,6 +90,12 @@ class Replayer {
   void on_exec();
   int on_signal(int sig);
   void on_exit(int status);
+  int async_signal_now();
+  bool advance_to(const Event& target);
+  bool resume_and_wait(int request, int* status, const char* doing);
+  bool step_one(const char* doing);
+  std::string describe_stop(int status) const;
+  void set_siginfo(const Event& e);
   void apply_mem_writes(const Event& e);
   void fill_mapping(const Event& e);
   void echo_output(const Event& e);
@@ -72,6 +103,7 @@ class Replayer {
   const ReplayOptions& opt_;
   ReplayResult res_;
   std::vector<Event> ev_;
+  std::vector<bool> natural_;  // signal events the replay will cause by itself
   std::map<std::string, std::string> meta_;
   std::vector<std::string> env_;
   size_t pos_ = 0;
@@ -82,6 +114,9 @@ class Replayer {
   uint64_t ticks_config_ = 0;
   bool launched_ = false;
   bool diverged_ = false;
+  bool exited_ = false;
+  StopKind stop_ = StopKind::kPtraceEvent;
+  int inject_pending_ = 0;  // a signal queued at a syscall exit, delivered at its next stop
   size_t pending_ = kNone;
   ReplayMode pending_mode_ = ReplayMode::kEmulate;
   bool pending_emulated_ = false;
@@ -120,6 +155,25 @@ bool Replayer::load() {
   }
   rec_pid_ = ev_[0].tid;
   res_.total_events = ev_.size();
+
+  // Which signals will happen again on their own? Faults caused by an
+  // instruction, and signals the program sent itself with kill/tgkill
+  // (replay really performs those calls). Everything else we deliver.
+  natural_.assign(ev_.size(), false);
+  for (size_t i = 0; i < ev_.size(); ++i) {
+    const Event& e = ev_[i];
+    if (e.kind != EventKind::kSignal) continue;
+    int s = e.signo;
+    bool fault = (s == SIGSEGV || s == SIGBUS || s == SIGILL || s == SIGFPE || s == SIGTRAP) &&
+                 (e.si_code > 0 || e.si_code == SI_KERNEL);
+    bool self = false;
+    for (size_t j = i; j-- > 0;) {
+      if (ev_[j].tid != e.tid) continue;
+      self = is_self_signal_call(ev_[j], rec_pid_, s);
+      break;
+    }
+    natural_[i] = fault || self;
+  }
   return true;
 }
 
@@ -132,20 +186,185 @@ void Replayer::diverge(const std::string& what) {
 bool Replayer::check_position(const Event& e, uint64_t rip, const char* what) {
   if (e.rip != rip) {
     diverge(strprintf("%s happened at address 0x%llx, the recording has it at 0x%llx", what,
-                      static_cast<unsigned long long>(rip),
-                      static_cast<unsigned long long>(e.rip)));
+                      static_cast<unsigned long long>(rip), static_cast<unsigned long long>(e.rip)));
     return false;
   }
   if (res_.ticks_checked && e.ticks != kNoTicks) {
     uint64_t now = ticks_.read();
     if (now != e.ticks) {
       diverge(strprintf("%s came after %llu conditional branches, the recording has %llu", what,
-                        static_cast<unsigned long long>(now),
-                        static_cast<unsigned long long>(e.ticks)));
+                        static_cast<unsigned long long>(now), static_cast<unsigned long long>(e.ticks)));
       return false;
     }
   }
   return true;
+}
+
+std::string Replayer::describe_stop(int st) const {
+  if (WIFEXITED(st)) return strprintf("the program exited with code %d", WEXITSTATUS(st));
+  if (WIFSIGNALED(st)) return "the program was killed by " + signal_name(WTERMSIG(st));
+  if (WIFSTOPPED(st)) {
+    int sig = WSTOPSIG(st);
+    if (sig == kSyscallStopSig) return "the program made a system call";
+    return "the program stopped with " + signal_name(sig);
+  }
+  return "unexpected wait status";
+}
+
+bool Replayer::resume_and_wait(int request, int* status, const char* doing) {
+  if (ptrace(static_cast<__ptrace_request>(request), pid_, nullptr, nullptr) != 0) {
+    diverge(strprintf("cannot resume the program %s: %s", doing, strerror(errno)));
+    return false;
+  }
+  while (waitpid(pid_, status, __WALL) < 0) {
+    if (errno != EINTR) {
+      diverge(strprintf("waitpid failed %s", doing));
+      return false;
+    }
+  }
+  if (WIFEXITED(*status) || WIFSIGNALED(*status)) {
+    exited_ = true;
+    diverge(describe_stop(*status) + " " + doing);
+    return false;
+  }
+  return true;
+}
+
+// Executes exactly one instruction. Refuses to step over a system call:
+// between two recorded events there are none, so seeing one is a divergence.
+bool Replayer::step_one(const char* doing) {
+  user_regs_struct r{};
+  unsigned char insn[2] = {};
+  if (get_regs(pid_, &r) && mem_.read(r.rip, insn, 2) &&
+      ((insn[0] == 0x0f && insn[1] == 0x05) || (insn[0] == 0xcd && insn[1] == 0x80))) {
+    diverge(strprintf("the program is about to make a system call %s", doing));
+    return false;
+  }
+  int st = 0;
+  if (!resume_and_wait(PTRACE_SINGLESTEP, &st, doing)) return false;
+  if (!WIFSTOPPED(st) || WSTOPSIG(st) != SIGTRAP) {
+    diverge(describe_stop(st) + " " + doing);
+    return false;
+  }
+  return true;
+}
+
+// Moves the program forward to the exact moment of `target`, a recorded
+// asynchronous signal, and leaves it in a signal-delivery-stop there.
+//
+//   1. Far away: arm the branch counter to interrupt kSkidMargin branches
+//      early and let the program run at full speed.
+//   2. Close: put an int3 on the target address and run to it, as many
+//      times as needed until the branch count matches too.
+//   3. Same address and count but different registers (a rep instruction
+//      part way through): single-step until the registers match.
+bool Replayer::advance_to(const Event& target) {
+  std::string doing = "while running to the recorded " + signal_name(target.signo);
+  if (!res_.ticks_checked || target.ticks == kNoTicks) {
+    diverge("the recording has an asynchronous " + signal_name(target.signo) +
+            "; placing it exactly needs the hardware branch counter");
+    return false;
+  }
+  user_regs_struct want{};
+  const Blob* rb = target.find_blob(BlobTag::kRegs);
+  bool have_want = rb && rb->data.size() == sizeof want;
+  if (have_want) memcpy(&want, rb->data.data(), sizeof want);
+  const uint64_t T = target.ticks;
+
+  for (int guard = 0; guard < 1000000; ++guard) {
+    user_regs_struct r{};
+    if (!get_regs(pid_, &r)) {
+      diverge("cannot read the registers " + doing);
+      return false;
+    }
+    uint64_t now = ticks_.read();
+    if (now > T) {
+      diverge(strprintf("ran past the recorded %s: %llu branches, the recording has it at %llu",
+                        signal_name(target.signo).c_str(), static_cast<unsigned long long>(now),
+                        static_cast<unsigned long long>(T)));
+      return false;
+    }
+    if (now == T && r.rip == target.rip) {
+      if (!have_want || regs_match(r, want)) return true;
+      if (!step_one(doing.c_str())) return false;
+      continue;
+    }
+    if (T - now > kSkidMargin) {
+      TicksInterrupt irq;
+      if (!irq.arm(pid_, ticks_config_, T - now - kSkidMargin)) {
+        diverge("cannot arm the branch counter interrupt");
+        return false;
+      }
+      int st = 0;
+      if (!resume_and_wait(PTRACE_SYSCALL, &st, doing.c_str())) return false;
+      if (!WIFSTOPPED(st) || WSTOPSIG(st) != kTicksInterruptSignal) {
+        diverge(describe_stop(st) + " " + doing);
+        return false;
+      }
+      continue;
+    }
+    if (r.rip == target.rip) {  // leave the address before breaking on it again
+      if (!step_one(doing.c_str())) return false;
+      continue;
+    }
+    unsigned char orig = 0;
+    const unsigned char int3 = 0xcc;
+    if (!mem_.read(target.rip, &orig, 1) || !mem_.write(target.rip, &int3, 1)) {
+      diverge("cannot place a breakpoint " + doing);
+      return false;
+    }
+    int st = 0;
+    bool resumed = resume_and_wait(PTRACE_SYSCALL, &st, doing.c_str());
+    if (!exited_) mem_.write(target.rip, &orig, 1);
+    if (!resumed) return false;
+    if (!WIFSTOPPED(st) || WSTOPSIG(st) != SIGTRAP || !get_regs(pid_, &r) || r.rip != target.rip + 1) {
+      diverge(describe_stop(st) + " " + doing);
+      return false;
+    }
+    r.rip = target.rip;
+    set_regs(pid_, r);
+  }
+  diverge("could not reach the recorded moment " + doing);
+  return false;
+}
+
+void Replayer::set_siginfo(const Event& e) {
+  const Blob* b = e.find_blob(BlobTag::kSigInfo);
+  if (!b || b->data.size() != sizeof(siginfo_t)) return;
+  siginfo_t si;
+  memcpy(&si, b->data.data(), sizeof si);
+  ptrace(PTRACE_SETSIGINFO, pid_, nullptr, &si);
+}
+
+// If the next recorded event is a signal the replay will not cause by
+// itself, delivers it at exactly its recorded moment. Returns the signal to
+// resume with, or 0.
+int Replayer::async_signal_now() {
+  const Event* e = peek();
+  if (!e || e->kind != EventKind::kSignal || natural_[pos_]) return 0;
+  user_regs_struct r{};
+  if (!get_regs(pid_, &r)) {
+    diverge("cannot read the registers");
+    return 0;
+  }
+  user_regs_struct want{};
+  const Blob* rb = e->find_blob(BlobTag::kRegs);
+  bool here = r.rip == e->rip && (!res_.ticks_checked || ticks_.read() == e->ticks);
+  if (here && rb && rb->data.size() == sizeof want) {
+    memcpy(&want, rb->data.data(), sizeof want);
+    here = regs_match(r, want);
+  }
+  if (here && stop_ == StopKind::kSyscallExit) {
+    // Resuming from a syscall-exit-stop with a signal queues it. The kernel
+    // then delivers it exactly as it did when recording, restart rules and all.
+    inject_pending_ = e->signo;
+    return e->signo;
+  }
+  if (!here && !advance_to(*e)) return 0;
+  set_siginfo(*e);
+  pos_++;
+  res_.signals++;
+  return e->signo;
 }
 
 void Replayer::on_syscall_entry(const SyscallInfo& info) {
@@ -338,6 +557,15 @@ void Replayer::on_exec() {
 int Replayer::on_signal(int sig) {
   siginfo_t si{};
   if (ptrace(PTRACE_GETSIGINFO, pid_, nullptr, &si) != 0) return 0;  // group-stop
+  if (inject_pending_ && sig == inject_pending_) {
+    // The signal we queued at the last syscall exit, arriving now.
+    inject_pending_ = 0;
+    if (const Event* e = peek()) set_siginfo(*e);
+    pos_++;
+    res_.signals++;
+    return sig;
+  }
+  if (sig == kTicksInterruptSignal && si.si_code > 0 && si.si_code <= 6) return 0;  // stray interrupt
   user_regs_struct r{};
   if (!get_regs(pid_, &r)) {
     diverge("cannot read the registers");
@@ -381,6 +609,7 @@ int Replayer::on_signal(int sig) {
 }
 
 void Replayer::on_exit(int status) {
+  exited_ = true;
   res_.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
   const Event* e = peek();
   if (!e || e->kind != EventKind::kExit) {
@@ -516,15 +745,13 @@ ReplayResult Replayer::run() {
   }
   ptrace(PTRACE_SYSCALL, pid_, nullptr, nullptr);
 
-  bool alive = true;
-  while (alive) {
+  while (!exited_ && !diverged_) {
     if (waitpid(pid_, &st, __WALL) < 0) {
       if (errno == EINTR) continue;
       break;
     }
     if (WIFEXITED(st) || WIFSIGNALED(st)) {
       on_exit(st);
-      alive = false;
       break;
     }
     if (!WIFSTOPPED(st)) continue;
@@ -536,21 +763,28 @@ ReplayResult Replayer::run() {
       if (!get_syscall_info(pid_, &info)) {
         diverge("PTRACE_GET_SYSCALL_INFO failed");
       } else if (info.op == kSyscallInfoEntry) {
+        stop_ = StopKind::kSyscallEntry;
         on_syscall_entry(info);
       } else if (info.op == kSyscallInfoExit) {
+        stop_ = StopKind::kSyscallExit;
         on_syscall_exit();
       }
-    } else if (sig == SIGTRAP && event == PTRACE_EVENT_EXEC) {
-      on_exec();
     } else if (sig == SIGTRAP && event != 0) {
-      // No other ptrace events are expected in a single-threaded replay.
+      stop_ = StopKind::kPtraceEvent;
+      if (event == PTRACE_EVENT_EXEC) on_exec();
     } else {
+      stop_ = StopKind::kSignalDelivery;
       deliver = on_signal(sig);
+    }
+    // Before resuming: is a recorded asynchronous signal due between here and the next stop?
+    if (!diverged_ && deliver == 0 && launched_ &&
+        (stop_ == StopKind::kSyscallExit || stop_ == StopKind::kSignalDelivery)) {
+      deliver = async_signal_now();
     }
     if (diverged_) break;
     ptrace(PTRACE_SYSCALL, pid_, nullptr, reinterpret_cast<void*>(static_cast<long>(deliver)));
   }
-  if (alive) {
+  if (!exited_) {
     kill(pid_, SIGKILL);
     while (waitpid(pid_, &st, __WALL) > 0 && !(WIFEXITED(st) || WIFSIGNALED(st))) {
     }

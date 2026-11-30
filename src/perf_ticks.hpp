@@ -68,4 +68,24 @@ class TicksCounter {
   int fd_ = -1;
 };
 
+// The signal a TicksInterrupt sends. Programs almost never use SIGSTKFLT.
+inline constexpr int kTicksInterruptSignal = 16;  // SIGSTKFLT
+
+// Interrupts a thread after it retires a given number of further conditional
+// branches, by having the kernel send it kTicksInterruptSignal. This is how
+// replay runs at full speed to just before an exact point in the program.
+class TicksInterrupt {
+ public:
+  TicksInterrupt() = default;
+  ~TicksInterrupt();
+  TicksInterrupt(const TicksInterrupt&) = delete;
+  TicksInterrupt& operator=(const TicksInterrupt&) = delete;
+
+  bool arm(pid_t tid, uint64_t raw_config, uint64_t period);
+  void disarm();
+
+ private:
+  int fd_ = -1;
+};
+
 }  // namespace td

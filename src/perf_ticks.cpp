@@ -1,6 +1,7 @@
 #include "perf_ticks.hpp"
 
 #include <cpuid.h>
+#include <fcntl.h>
 #include <linux/perf_event.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -163,6 +164,37 @@ uint64_t TicksCounter::read() const {
   uint64_t v = 0;
   if (::read(fd_, &v, sizeof v) != static_cast<ssize_t>(sizeof v)) return kNoTicks;
   return v;
+}
+
+TicksInterrupt::~TicksInterrupt() { disarm(); }
+
+bool TicksInterrupt::arm(pid_t tid, uint64_t raw_config, uint64_t period) {
+  disarm();
+  perf_event_attr attr;
+  memset(&attr, 0, sizeof attr);
+  attr.size = sizeof attr;
+  attr.type = PERF_TYPE_RAW;
+  attr.config = raw_config;
+  attr.sample_period = period;
+  attr.wakeup_events = 1;
+  attr.disabled = 1;
+  attr.exclude_kernel = 1;
+  attr.exclude_hv = 1;
+  fd_ = static_cast<int>(syscall(SYS_perf_event_open, &attr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC));
+  if (fd_ < 0) return false;
+  f_owner_ex owner{F_OWNER_TID, tid};
+  if (fcntl(fd_, F_SETOWN_EX, &owner) != 0 || fcntl(fd_, F_SETFL, O_ASYNC) != 0 ||
+      fcntl(fd_, F_SETSIG, kTicksInterruptSignal) != 0 ||
+      ioctl(fd_, PERF_EVENT_IOC_ENABLE, 0) != 0) {
+    disarm();
+    return false;
+  }
+  return true;
+}
+
+void TicksInterrupt::disarm() {
+  if (fd_ >= 0) close(fd_);
+  fd_ = -1;
 }
 
 }  // namespace td

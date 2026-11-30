@@ -368,8 +368,14 @@ int Recorder::on_signal_stop(Thread& t, int sig) {
   e.ticks = t.ticks.read();
   e.signo = sig;
   e.si_code = si.si_code;
+  // Full registers name the exact moment (even part way through a rep
+  // instruction), and the siginfo lets replay deliver an identical signal.
   user_regs_struct r{};
-  if (get_regs(t.tid, &r)) e.rip = r.rip;
+  if (get_regs(t.tid, &r)) {
+    e.rip = r.rip;
+    e.blobs.push_back({BlobTag::kRegs, 0, std::string(reinterpret_cast<const char*>(&r), sizeof r)});
+  }
+  e.blobs.push_back({BlobTag::kSigInfo, 0, std::string(reinterpret_cast<const char*>(&si), sizeof si)});
   write(e);
   return sig;
 }

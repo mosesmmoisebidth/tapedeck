@@ -38,7 +38,7 @@ target_compile_options(tapedeck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra 
 
 # Small programs the tests record.
 enable_testing()
-foreach(prog hello rdtsc files loop random clock pid crash)
+foreach(prog hello rdtsc files loop random clock pid crash alarm)
   add_executable(td_test_${prog} tests/programs/${prog}.c)
   set_target_properties(td_test_${prog} PROPERTIES
     OUTPUT_NAME ${prog}

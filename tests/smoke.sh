@@ -111,6 +111,10 @@ replay_same clock "$P/clock"
 replay_same pid "$P/pid"
 replay_same crash "$P/crash"
 replay_same loop "$P/loop"
+if grep -q "fast mode" "$T/env.txt"; then
+  # Timer signals landing at arbitrary instructions: needs the branch counter.
+  replay_same alarm "$P/alarm"
+fi
 mkdir "$T/dir" && touch "$T/dir/a" "$T/dir/b" && echo hi > "$T/dir/c"
 replay_same ls ls -la --time-style=+%s "$T/dir"
 if command -v python3 > /dev/null; then

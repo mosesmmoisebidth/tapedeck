@@ -56,6 +56,16 @@ foreach(prog hello rdtsc files loop random clock pid crash alarm watch)
 endforeach()
 # The time-travel test wants plain, unoptimised code with debug info.
 target_compile_options(td_test_watch PRIVATE -O0 -g)
+# Multithreaded test programs (Phase 7).
+find_package(Threads REQUIRED)
+foreach(prog race pingpong)
+  add_executable(td_test_${prog} tests/programs/${prog}.c)
+  set_target_properties(td_test_${prog} PROPERTIES
+    OUTPUT_NAME ${prog}
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_compile_options(td_test_${prog} PRIVATE -g)
+  target_link_libraries(td_test_${prog} PRIVATE Threads::Threads)
+endforeach()
 
 # The demo: a toy market maker with a bug (see examples/strategy).
 add_executable(market_maker examples/strategy/market_maker.c)

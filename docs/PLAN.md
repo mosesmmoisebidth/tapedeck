@@ -53,7 +53,10 @@ execution packets (`bs`, `bc`), so existing tools work on top of it:
 
 ## Phases
 
-Done: Phases 0 to 5 and tapedeck studio. Next: Phase 7 (threads) and Phase 8 (speed).
+Done: Phases 0 to 5, Phase 7 and tapedeck studio. Next: Phase 8 (speed). Open items: child
+processes (fork), checkpoints inside multithreaded stretches (today going back there replays
+from the last single-threaded checkpoint), and a thread exiting with pthread_exit while it is
+the process's first thread.
 
 ### tapedeck studio (done)
 A desktop debugger built with Dear ImGui (docking) on SDL2 and OpenGL 3, Zydis for

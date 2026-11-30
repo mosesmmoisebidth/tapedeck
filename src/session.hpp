@@ -32,6 +32,7 @@ struct Moment {
   user_regs_struct regs{};
   bool at_event = false;   // stopped at event `event` itself, before replaying it
   bool at_end = false;     // the program has ended
+  uint32_t tid = 0;        // the thread (as recorded) that is running at this moment
 };
 
 struct Stop {

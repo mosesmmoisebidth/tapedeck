@@ -20,12 +20,14 @@ namespace {
 using td::Event;
 using td::EventKind;
 
-enum class EvCat { kCall, kShaping, kOutput, kClock, kSignal, kProcess };
+enum class EvCat { kCall, kShaping, kOutput, kClock, kSignal, kProcess, kThread };
 
 EvCat category(const Event& e) {
   switch (e.kind) {
     case EventKind::kRdtsc: return EvCat::kClock;
     case EventKind::kSignal: return EvCat::kSignal;
+    case EventKind::kSwitch:
+    case EventKind::kThreadStart: return EvCat::kThread;
     case EventKind::kSyscall:
       if ((e.nr == SYS_write || e.nr == SYS_writev) && (e.args[0] == 1 || e.args[0] == 2)) return EvCat::kOutput;
       if (td::replay_mode(e.nr) != td::ReplayMode::kEmulate) return EvCat::kShaping;
@@ -43,13 +45,15 @@ ImU32 cat_color(EvCat c) {
     case EvCat::kClock: return pal::kAmber;
     case EvCat::kSignal: return pal::kRed;
     case EvCat::kProcess: return pal::kText;
+    case EvCat::kThread: return pal::kTeal;
   }
   return pal::kText;
 }
 
 int cat_rank(EvCat c) {  // which colour wins when several events share a pixel
   switch (c) {
-    case EvCat::kSignal: return 5;
+    case EvCat::kSignal: return 6;
+    case EvCat::kThread: return 5;
     case EvCat::kOutput: return 4;
     case EvCat::kProcess: return 3;
     case EvCat::kClock: return 2;
@@ -66,6 +70,7 @@ const char* cat_name(EvCat c) {
     case EvCat::kClock: return "clock read (rdtsc)";
     case EvCat::kSignal: return "signal";
     case EvCat::kProcess: return "exec / exit";
+    case EvCat::kThread: return "thread switch or new thread";
   }
   return "";
 }

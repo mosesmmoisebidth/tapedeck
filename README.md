@@ -15,9 +15,9 @@ recording backwards: `order_price` was written by `quote_order()` from `fair`, `
 written by `on_quote()` from `last_ask`, and `last_ask` was written here, as `0`, from a
 damaged line of market data (`ask = 0` in the locals). Each step took a few milliseconds.*
 
-> **Status:** recording, exact replay, exact signal delivery, reverse execution, the desktop
-> debugger and a gdb server work. Next: multithreaded programs, and speed. See the
-> [roadmap](docs/PLAN.md).
+> **Status:** recording, exact replay (including multithreaded programs), exact signal
+> delivery, reverse execution, the desktop debugger and a gdb server work. Next: speed. See
+> the [roadmap](docs/PLAN.md).
 
 ## Why
 
@@ -44,6 +44,11 @@ mismatch is reported with both sides. Timer signals and other asynchronous signa
 delivered at exactly the recorded instruction: the branch counter interrupts the program just
 before the spot, an `int3` takes it to the exact address, and the full register set confirms
 the moment.
+
+**Threads.** With more than one thread, tapedeck runs one thread at a time: the running thread
+keeps the CPU until its time slice ends (a branch counter interrupt after 50,000 branches) or
+it enters a call that may block, such as a futex wait. Every hand-over is recorded at its
+exact position, so the replay interleaves the threads identically, data races included.
 
 **Go backwards.** Replay is an engine (`ReplaySession`) with breakpoints, hardware
 watchpoints, single-step, and the same in reverse. It keeps checkpoints: frozen copies of the
@@ -108,6 +113,10 @@ stack shows the parser in `main()` that accepted a line with no ask price. See
   after the input file is deleted. 2,300 replays in a row without a single divergence.
 - A loop interrupted by a 2 ms timer 20+ times, whose result depends on the exact instruction
   each signal hit, replays identically 50 times in a row.
+- Two threads racing on an unlocked counter lose a different number of updates on every run
+  (350,003, then 299,991, then 350,004); each replay loses exactly the same ones. A producer
+  and two consumers on a mutex and condition variables (1,500 blocking hand-offs) replay with
+  the same split of work every time.
 - A watchpoint on a variable written 20 times stops on the same 20 writes going backwards
   from the end, each at the identical moment. 300 steps forward then 300 reverse-steps across
   system calls visit the same moments.

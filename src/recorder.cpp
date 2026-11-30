@@ -22,9 +22,11 @@
 #include <unistd.h>
 #include <x86intrin.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -47,6 +49,17 @@ namespace fs = std::filesystem;
 namespace td {
 namespace {
 
+// With more than one thread, only one runs user code at a time (see run()).
+enum class TState {
+  kRunnable,   // stopped, waiting for the CPU
+  kRunning,    // the one thread executing
+  kInSyscall,  // inside a system call that may block; others may run meanwhile
+  kExited,
+};
+
+// Branches a thread may run before another thread gets the CPU.
+constexpr uint64_t kTimeSlice = 50000;
+
 struct Thread {
   pid_t tid = 0;
   TicksCounter ticks;
@@ -56,7 +69,38 @@ struct Thread {
   Event pending;                // the system call waiting for its exit stop
   bool exec_stashed = false;    // an exec event to write right after the execve call
   Event exec_event;
+  bool start_stashed = false;   // a new-thread event to write right after the clone call
+  Event start_event;
+  TState state = TState::kRunnable;
+  bool exit_pending = false;    // stopped at a syscall exit while off the CPU; event not written yet
+  int signal_pending = 0;       // stopped at a signal-delivery stop while off the CPU
+  TicksInterrupt slice;
+  uint64_t slice_end = 0;
 };
+
+// System calls that can wait for another thread (or the outside world). A
+// thread entering one gives up the CPU, or the others could never wake it.
+bool may_block(const Event& e) {
+  switch (e.nr) {
+    case SYS_futex: {
+      int op = static_cast<int>(e.args[1]) & 0x7f;
+      return op == 0 || op == 6 || op == 9 || op == 11 || op == 13;  // WAIT, LOCK_PI, WAIT_BITSET, WAIT_REQUEUE_PI, LOCK_PI2
+    }
+    case SYS_read: case SYS_readv: case SYS_recvfrom: case SYS_recvmsg: case SYS_recvmmsg:
+    case SYS_poll: case SYS_ppoll: case SYS_select: case SYS_pselect6:
+    case SYS_epoll_wait: case SYS_epoll_pwait:
+    case SYS_nanosleep: case SYS_clock_nanosleep:
+    case SYS_wait4: case SYS_waitid:
+    case SYS_accept: case SYS_accept4: case SYS_connect:
+    case SYS_pause: case SYS_rt_sigsuspend: case SYS_rt_sigtimedwait:
+    case SYS_sched_yield: case SYS_flock: case SYS_msgrcv: case SYS_semop: case SYS_semtimedop:
+      return true;
+    case SYS_fcntl:
+      return e.args[1] == F_SETLKW || e.args[1] == F_OFD_SETLKW;
+    default:
+      return false;
+  }
+}
 
 std::string utc_now() {
   char buf[32];
@@ -100,6 +144,13 @@ class Recorder {
   Thread& thread(pid_t tid, bool enable_on_exec = false);
   void write(const Event& e);
   void on_syscall_stop(Thread& t);
+  void finish_syscall(Thread& t);
+  bool multi_threaded() const;
+  void resume(Thread& t, int sig);
+  void schedule(Thread& t);
+  void make_runnable(Thread& t);
+  void switch_away(Thread& t, uint8_t reason);
+  Thread* pick_next();
   void on_ptrace_event(Thread& t, int event);
   int on_signal_stop(Thread& t, int sig);
   void on_exit(pid_t tid, int status);
@@ -117,6 +168,8 @@ class Recorder {
   std::set<uint64_t> warned_;
   std::set<std::string> copied_files_;
   pid_t main_pid_ = -1;
+  pid_t running_ = -1;          // the thread on the CPU, or -1
+  std::deque<pid_t> runq_;      // runnable threads, round robin
   bool launched_ = false;  // the main program has been exec'd
   bool default_dir_ = false;
   std::string cpu_name_;
@@ -253,7 +306,10 @@ void Recorder::on_syscall_stop(Thread& t) {
     e.returned = true;
     // A failed execve from the launcher (execvp searching PATH) is noise.
     bool launcher_noise = t.tid == main_pid_ && e.nr == SYS_execve && !launched_;
-    if (!launcher_noise) {
+    if (launcher_noise) {
+      t.record_pending = false;
+    } else {
+      // Capture what the kernel wrote now, before another thread can touch it.
       ReplayMode mode = replay_mode(e.nr);
       if (mode == ReplayMode::kEmulate) {
         if (!capture_outputs(t.tid, e) && warned_.insert(e.nr).second && !opt_.quiet) {
@@ -263,13 +319,101 @@ void Recorder::on_syscall_stop(Thread& t) {
       } else if (mode == ReplayMode::kMmap && e.ret >= 0) {
         capture_mapping(t.tid, e);
       }
-      write(e);
     }
-    if (t.exec_stashed) {
-      write(t.exec_event);
-      t.exec_stashed = false;
+    // The event goes into the trace when the thread runs user code again:
+    // now if it holds the CPU, else when it next gets it.
+    if (t.tid == running_) {
+      finish_syscall(t);
+    } else {
+      t.exit_pending = true;
     }
   }
+}
+
+void Recorder::finish_syscall(Thread& t) {
+  if (t.record_pending) write(t.pending);
+  t.record_pending = false;
+  if (t.exec_stashed) {
+    write(t.exec_event);
+    t.exec_stashed = false;
+  }
+  if (t.start_stashed) {
+    write(t.start_event);
+    t.start_stashed = false;
+  }
+}
+
+bool Recorder::multi_threaded() const { return threads_.size() > 1; }
+
+void Recorder::resume(Thread& t, int sig) {
+  // The thread on the CPU gets a time slice whenever others are waiting for it.
+  if (t.tid == running_ && multi_threaded() && res_.ticks && t.slice_end == 0) {
+    t.slice_end = t.ticks.read() + kTimeSlice;
+    t.slice.arm(t.tid, res_.ticks_event, kTimeSlice);
+  }
+  if (ptrace(PTRACE_SYSCALL, t.tid, nullptr, reinterpret_cast<void*>(static_cast<long>(sig))) != 0 &&
+      errno != ESRCH && !opt_.quiet) {
+    warn("cannot resume thread %d: %s", t.tid, strerror(errno));
+  }
+}
+
+void Recorder::make_runnable(Thread& t) {
+  t.state = TState::kRunnable;
+  if (std::find(runq_.begin(), runq_.end(), t.tid) == runq_.end()) runq_.push_back(t.tid);
+}
+
+Thread* Recorder::pick_next() {
+  while (!runq_.empty()) {
+    pid_t p = runq_.front();
+    runq_.pop_front();
+    auto it = threads_.find(p);
+    if (it != threads_.end() && it->second->state == TState::kRunnable && it->second->seen_first_stop) {
+      return it->second.get();
+    }
+  }
+  return nullptr;
+}
+
+// The thread on the CPU stops running here. Replay must stop it at exactly
+// the same point and run the next thread, so the position goes in the trace.
+void Recorder::switch_away(Thread& t, uint8_t reason) {
+  Event e;
+  e.kind = EventKind::kSwitch;
+  e.tid = static_cast<uint32_t>(t.tid);
+  e.switch_reason = reason;
+  if (reason == kSwitchBlocked) {
+    e.ticks = t.pending.ticks;
+    e.rip = t.pending.rip;
+    e.nr = t.pending.nr;
+  } else {
+    e.ticks = t.ticks.read();
+    user_regs_struct r{};
+    if (get_regs(t.tid, &r)) {
+      e.rip = r.rip;
+      e.blobs.push_back({BlobTag::kRegs, 0, std::string(reinterpret_cast<const char*>(&r), sizeof r)});
+    }
+  }
+  write(e);
+  t.slice.disarm();
+  t.slice_end = 0;
+  running_ = -1;
+}
+
+void Recorder::schedule(Thread& t) {
+  if (t.exit_pending) {
+    t.exit_pending = false;
+    finish_syscall(t);
+  }
+  int deliver = 0;
+  if (t.signal_pending) {
+    int sig = t.signal_pending;
+    t.signal_pending = 0;
+    deliver = on_signal_stop(t, sig);
+  }
+  t.state = TState::kRunning;
+  running_ = t.tid;
+  t.slice_end = 0;
+  resume(t, deliver);
 }
 
 void Recorder::on_ptrace_event(Thread& t, int event) {
@@ -317,7 +461,13 @@ void Recorder::on_ptrace_event(Thread& t, int event) {
       e.parent_tid = static_cast<uint32_t>(t.tid);
       e.new_process = event != PTRACE_EVENT_CLONE;
       e.ticks = t.ticks.read();
-      write(e);
+      // Written right after the clone call itself, which is written at its exit.
+      if (t.in_syscall) {
+        t.start_event = e;
+        t.start_stashed = true;
+      } else {
+        write(e);
+      }
       break;
     }
     default:
@@ -381,6 +531,7 @@ int Recorder::on_signal_stop(Thread& t, int sig) {
 }
 
 void Recorder::on_exit(pid_t tid, int status) {
+  if (tid == running_) running_ = -1;
   Event e;
   e.kind = EventKind::kExit;
   e.tid = static_cast<uint32_t>(tid);
@@ -510,11 +661,26 @@ RecordResult Recorder::run() {
   if (ptrace(PTRACE_SETOPTIONS, main_pid_, nullptr, reinterpret_cast<void*>(options)) != 0) {
     die("PTRACE_SETOPTIONS failed: %s", strerror(errno));
   }
-  thread(main_pid_, /*enable_on_exec=*/true).seen_first_stop = true;
+  Thread& first = thread(main_pid_, /*enable_on_exec=*/true);
+  first.seen_first_stop = true;
+  first.state = TState::kRunning;
+  running_ = main_pid_;
   ptrace(PTRACE_SYSCALL, main_pid_, nullptr, nullptr);
 
+  // The scheduler. With one thread this is a plain ptrace loop. With more,
+  // only one thread runs user code at a time: it keeps the CPU until its
+  // time slice ends (a branch counter interrupt) or it enters a system call
+  // that may block. Each hand-over is written to the trace as a switch event
+  // at its exact position, so replay can interleave the threads identically.
   int main_status = 0;
   for (;;) {
+    if (running_ < 0) {
+      if (Thread* next = pick_next()) {
+        schedule(*next);
+        continue;
+      }
+      // Nobody runnable: every live thread waits in a system call, or none are left.
+    }
     pid_t tid = waitpid(-1, &st, __WALL);
     if (tid < 0) {
       if (errno == EINTR) continue;
@@ -531,20 +697,55 @@ RecordResult Recorder::run() {
     Thread& t = thread(tid);
     int sig = WSTOPSIG(st);
     int event = (st >> 16) & 0xffff;
+
+    if (sig == SIGSTOP && !t.seen_first_stop) {  // a new thread, created stopped
+      t.seen_first_stop = true;
+      if (t.tid == running_) {
+        resume(t, 0);
+      } else {
+        make_runnable(t);
+      }
+      continue;
+    }
+    if (t.tid != running_) {
+      // Off the CPU: a thread waiting in a system call came back, or got a
+      // signal there. It waits for the CPU like everyone else.
+      if (sig == kSyscallStopSig) {
+        on_syscall_stop(t);
+      } else if (sig == SIGTRAP && event != 0) {
+        on_ptrace_event(t, event);
+      } else if (sig != kTicksInterruptSignal) {
+        t.signal_pending = sig;
+      }
+      make_runnable(t);
+      continue;
+    }
+
     int deliver = 0;
     if (sig == kSyscallStopSig) {
       on_syscall_stop(t);
+      if (t.in_syscall && t.record_pending && multi_threaded() && may_block(t.pending)) {
+        switch_away(t, kSwitchBlocked);
+        t.state = TState::kInSyscall;
+        resume(t, 0);  // into the system call; it may sleep there while others run
+        continue;
+      }
     } else if (sig == SIGTRAP && event != 0) {
       on_ptrace_event(t, event);
-    } else if (sig == SIGSTOP && !t.seen_first_stop) {
-      t.seen_first_stop = true;
+    } else if (sig == kTicksInterruptSignal) {
+      siginfo_t si{};
+      ptrace(PTRACE_GETSIGINFO, t.tid, nullptr, &si);
+      bool slice_over = si.si_code > 0 && si.si_code <= 6 && t.slice_end && t.ticks.read() + 1000 >= t.slice_end;
+      if (slice_over && multi_threaded()) {
+        switch_away(t, kSwitchPreempted);
+        make_runnable(t);
+        continue;
+      }
+      if (!(si.si_code > 0 && si.si_code <= 6)) deliver = on_signal_stop(t, sig);  // the program's own SIGSTKFLT
     } else {
       deliver = on_signal_stop(t, sig);
     }
-    if (ptrace(PTRACE_SYSCALL, tid, nullptr, reinterpret_cast<void*>(static_cast<long>(deliver))) != 0 &&
-        errno != ESRCH && !opt_.quiet) {
-      warn("cannot resume thread %d: %s", tid, strerror(errno));
-    }
+    resume(t, deliver);
   }
   res_.seconds = now_seconds() - t0;
   sigaction(SIGINT, &old_int, nullptr);

@@ -17,7 +17,8 @@ enum class ReplayMode {
   kMremap,                // perform it, forcing the recorded destination
   kSignalSelf,            // kill/tgkill/tkill aimed at the program itself: perform it
   kExec,                  // execve: perform it
-  kUnsupported,           // new threads and processes (Phase 7)
+  kUnsupported,           // new processes (fork, vfork, clone without CLONE_THREAD)
+  kCloneThread,           // clone with CLONE_THREAD: perform it, then hand out the recorded thread id
 };
 
 ReplayMode replay_mode(uint64_t nr);

@@ -148,6 +148,10 @@ bool record_blocks(uint64_t nr) {
 #ifdef SYS_io_uring_setup
   if (nr == SYS_io_uring_setup) return true;
 #endif
+#ifdef SYS_clone3
+  // glibc then falls back to plain clone, whose arguments are all in registers.
+  if (nr == SYS_clone3) return true;
+#endif
   return nr == SYS_rseq;
 }
 

@@ -140,6 +140,10 @@ void TraceWriter::write(const Event& e) {
     case EventKind::kExit:
       w.u32(static_cast<uint32_t>(e.wait_status));
       break;
+    case EventKind::kSwitch:
+      w.u8(e.switch_reason);
+      w.u64(e.nr);
+      break;
   }
   w.u32(static_cast<uint32_t>(e.blobs.size()));
   for (const Blob& b : e.blobs) {
@@ -221,6 +225,10 @@ bool read_trace_events(const std::string& path, std::vector<Event>* out, std::st
         break;
       case EventKind::kExit:
         e.wait_status = static_cast<int32_t>(d.u32());
+        break;
+      case EventKind::kSwitch:
+        e.switch_reason = d.u8();
+        e.nr = d.u64();
         break;
       default:
         d.ok = false;

@@ -114,6 +114,22 @@ replay_same loop "$P/loop"
 if grep -q "fast mode" "$T/env.txt"; then
   # Timer signals landing at arbitrary instructions: needs the branch counter.
   replay_same alarm "$P/alarm"
+  # Threads: a data race that loses a different number of updates every run,
+  # and a producer with two consumers blocking on a mutex and condition
+  # variables. The replay must interleave the threads exactly as recorded.
+  replay_same race "$P/race"
+  replay_same pingpong "$P/pingpong"
+  # Time travel inside the multithreaded part: jump to a thread switch from
+  # two directions and land on the identical moment.
+  sw=$("$TD" dump "$T/r-pingpong" | awk '$1 ~ /^[0-9]+$/ && /gives up the CPU/ {print $1}' | sed -n '300p')
+  "$TD" script "$T/r-pingpong" "event=$sw" event=20 "event=$sw" rstep step > "$T/tt.txt" 2>&1
+  first=$(grep -m1 '^event=' "$T/tt.txt" | sed 's/  (.*ms)$//; s/^[^>]*>//')
+  third=$(grep '^event=' "$T/tt.txt" | sed -n '3p' | sed 's/  (.*ms)$//; s/^[^>]*>//')
+  if [ -n "$sw" ] && [ "$first" = "$third" ] && ! grep -q DIVERGED "$T/tt.txt"; then
+    ok "threads: jumping back and forth to a thread switch lands on the identical moment"
+  else
+    bad "threads time travel"; cat "$T/tt.txt"
+  fi
 fi
 mkdir "$T/dir" && touch "$T/dir/a" "$T/dir/b" && echo hi > "$T/dir/c"
 replay_same ls ls -la --time-style=+%s "$T/dir"

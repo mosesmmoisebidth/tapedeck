@@ -20,7 +20,7 @@
 namespace td {
 
 inline constexpr char kTraceMagic[8] = {'T', 'A', 'P', 'E', 'D', 'E', 'C', 'K'};
-inline constexpr uint32_t kTraceVersion = 2;
+inline constexpr uint32_t kTraceVersion = 3;
 
 enum class EventKind : uint8_t {
   kExec = 1,         // the program image was replaced (execve succeeded)
@@ -29,7 +29,12 @@ enum class EventKind : uint8_t {
   kSignal = 4,       // a signal delivered to the program
   kThreadStart = 5,  // a new thread or process joined the recording
   kExit = 6,         // a thread or process ended
+  kSwitch = 7,       // this thread stops running here and another one takes the CPU
 };
+
+// Why a thread gave up the CPU (kSwitch).
+inline constexpr uint8_t kSwitchPreempted = 0;  // its time slice ran out, at (ticks, registers)
+inline constexpr uint8_t kSwitchBlocked = 1;    // it entered a system call that may block (nr)
 
 enum class BlobTag : uint8_t {
   kStringArg = 1,    // key = argument index, data = the C string it pointed to
@@ -75,6 +80,9 @@ struct Event {
 
   // kExit
   int32_t wait_status = 0;
+
+  // kSwitch (nr holds the system call for kSwitchBlocked)
+  uint8_t switch_reason = kSwitchPreempted;
 
   // kExec
   std::string path;

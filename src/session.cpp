@@ -24,6 +24,7 @@
 
 #include <elf.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
@@ -101,7 +102,8 @@ bool is_self_signal_call(const Event& e, uint32_t pid, int signo) {
 
 bool same_moment(const Moment& a, const Moment& b) {
   if (a.at_end || b.at_end) return a.at_end == b.at_end;
-  return a.event == b.event && a.ticks == b.ticks && a.at_event == b.at_event && regs_match(a.regs, b.regs);
+  return a.event == b.event && a.tid == b.tid && a.ticks == b.ticks && a.at_event == b.at_event &&
+         regs_match(a.regs, b.regs);
 }
 
 // True if `a` is certainly earlier than `b`. Within one stretch of code with
@@ -144,6 +146,29 @@ struct ReplaySession::Impl {
   int stop_event = 0;
   bool handled = true;  // the current stop has been processed by the replay logic
   int deliver = 0;      // signal to deliver when resuming
+
+  // Threads. The fields above always describe the current thread (the one
+  // that runs next). The others wait here, each stopped where the recording
+  // switched away from it; switch_to() swaps their state in and out.
+  struct Parked {
+    pid_t pid = -1;
+    TicksCounter counter;
+    uint64_t ticks_base = 0;
+    StopKind stop = StopKind::kNone;
+    SyscallInfo info{};
+    int stop_sig = 0;
+    int stop_event = 0;
+    bool handled = true;
+    int deliver = 0;
+    size_t pending = kNoEvent;
+    ReplayMode pending_mode = ReplayMode::kEmulate;
+    bool pending_emulated = false;
+    int inject_pending = 0;
+  };
+  std::map<uint32_t, Parked> parked;  // keyed by the recorded thread id
+  uint32_t cur_tid = 0;               // recorded id of the current thread
+  pid_t leader = -1;                  // the replayed process (its first thread)
+  bool group_exiting = false;         // exit_group was called: every thread is about to end
   bool exited = false;
   bool diverged = false;
   std::string divergence;
@@ -188,9 +213,82 @@ struct ReplaySession::Impl {
     return stop == StopKind::kSyscallEntry || stop == StopKind::kEvent || stop == StopKind::kSignal;
   }
 
+  void save_current(Parked& p) {
+    p.pid = pid;
+    p.counter = std::move(counter);
+    p.ticks_base = ticks_base;
+    p.stop = stop;
+    p.info = info;
+    p.stop_sig = stop_sig;
+    p.stop_event = stop_event;
+    p.handled = handled;
+    p.deliver = deliver;
+    p.pending = st.pending;
+    p.pending_mode = st.pending_mode;
+    p.pending_emulated = st.pending_emulated;
+    p.inject_pending = st.inject_pending;
+  }
+
+  void load_current(Parked& p) {
+    pid = p.pid;
+    counter = std::move(p.counter);
+    ticks_base = p.ticks_base;
+    stop = p.stop;
+    info = p.info;
+    stop_sig = p.stop_sig;
+    stop_event = p.stop_event;
+    handled = p.handled;
+    deliver = p.deliver;
+    st.pending = p.pending;
+    st.pending_mode = p.pending_mode;
+    st.pending_emulated = p.pending_emulated;
+    st.inject_pending = p.inject_pending;
+  }
+
+  // Makes the thread recorded as `rec` the current one; the old one is parked.
+  bool switch_to(uint32_t rec) {
+    if (rec == cur_tid) return true;
+    auto it = parked.find(rec);
+    if (it == parked.end()) {
+      diverge(strprintf("the recording continues in thread %u, which does not exist in the replay", rec));
+      return false;
+    }
+    Parked incoming = std::move(it->second);
+    parked.erase(it);
+    save_current(parked[cur_tid]);
+    load_current(incoming);
+    cur_tid = rec;
+    return true;
+  }
+
+  // The current thread has ended: the thread of the next event takes over.
+  bool drop_current_and_switch() {
+    counter = TicksCounter();
+    const Event* e = peek();
+    if (!e || parked.empty()) return true;
+    auto it = parked.find(e->tid);
+    if (it == parked.end()) {
+      diverge(strprintf("the recording continues in thread %u, which does not exist in the replay", e->tid));
+      return false;
+    }
+    Parked incoming = std::move(it->second);
+    parked.erase(it);
+    load_current(incoming);
+    cur_tid = e->tid;
+    return true;
+  }
+
+  // The replay's id for the thread recorded as `rec`, or 0.
+  pid_t replay_tid(uint32_t rec) const {
+    if (rec == cur_tid) return pid;
+    auto it = parked.find(rec);
+    return it == parked.end() ? 0 : it->second.pid;
+  }
+
   Moment moment() const {
     Moment m;
     m.event = st.pos;
+    m.tid = cur_tid;
     if (exited) {
       m.at_end = true;
       m.ticks = end_ticks;
@@ -266,8 +364,8 @@ struct ReplaySession::Impl {
       start = end + 1;
     }
     for (const Event& x : ev) {
-      if (x.kind == EventKind::kThreadStart) {
-        *error = "this recording starts another thread or process; replaying those arrives in Phase 7";
+      if (x.kind == EventKind::kThreadStart && x.new_process) {
+        *error = "this recording starts a child process; replaying those is not supported yet (threads are)";
         return false;
       }
     }
@@ -277,6 +375,7 @@ struct ReplaySession::Impl {
       return false;
     }
     rec_pid = ev[0].tid;
+    cur_tid = rec_pid;
     natural.assign(ev.size(), false);
     for (size_t i = 0; i < ev.size(); ++i) {
       const Event& x = ev[i];
@@ -322,6 +421,7 @@ struct ReplaySession::Impl {
   // Launches the program and runs it until its execve has returned.
   bool start(std::string* error) {
     pid = launch_traced(spec);
+    leader = pid;
     if (pid < 0) {
       *error = strprintf("fork failed: %s", strerror(errno));
       return false;
@@ -331,7 +431,8 @@ struct ReplaySession::Impl {
       *error = "the program did not start under ptrace";
       return false;
     }
-    long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEFORK;
+    long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEFORK |
+                   PTRACE_O_TRACECLONE;
     if (ptrace(PTRACE_SETOPTIONS, pid, nullptr, reinterpret_cast<void*>(options)) != 0) {
       *error = strprintf("PTRACE_SETOPTIONS failed: %s", strerror(errno));
       return false;
@@ -374,8 +475,24 @@ struct ReplaySession::Impl {
   }
 
   void kill_active() {
-    if (!exited && pid > 0 && !is_checkpoint(pid)) kill_process(pid);
+    if (!exited && leader > 0 && !is_checkpoint(leader)) {
+      kill(leader, SIGKILL);
+      // Reap every thread; the first thread of a process is reported last.
+      std::vector<pid_t> tids;
+      if (pid > 0 && pid != leader) tids.push_back(pid);
+      for (const auto& [rec, p] : parked) {
+        if (p.pid > 0 && p.pid != leader) tids.push_back(p.pid);
+      }
+      tids.push_back(leader);
+      for (pid_t t : tids) {
+        int s = 0;
+        while (waitpid(t, &s, __WALL) == t && !(WIFEXITED(s) || WIFSIGNALED(s))) {
+        }
+      }
+    }
+    parked.clear();
     pid = -1;
+    leader = -1;
     mem.close();
   }
 
@@ -388,6 +505,23 @@ struct ReplaySession::Impl {
   // ------------------------------------------------------ stops and resumes
 
   bool wait_stop(int* s) {
+    if (group_exiting && !parked.empty()) {
+      // exit_group ends every thread. Reap the others first; the process's
+      // first thread is reported last, so it is waited for last.
+      std::vector<pid_t> tids;
+      for (const auto& [rec, p] : parked) {
+        if (p.pid != leader) tids.push_back(p.pid);
+      }
+      if (pid != leader) tids.push_back(pid);
+      for (pid_t t : tids) {
+        int ts = 0;
+        while (waitpid(t, &ts, __WALL) == t && !(WIFEXITED(ts) || WIFSIGNALED(ts))) {
+          ptrace(PTRACE_CONT, t, nullptr, nullptr);
+        }
+      }
+      parked.clear();
+      pid = leader;
+    }
     while (waitpid(pid, s, __WALL) < 0) {
       if (errno != EINTR) {
         diverge("waitpid failed");
@@ -430,25 +564,106 @@ struct ReplaySession::Impl {
   // Runs the replay logic for the current stop, once.
   void handle() {
     if (handled) return;
+    // At the entry of a system call where the recording switched threads
+    // (the call may block): this thread waits here, with the call not yet
+    // made, and the thread of the next event runs. The call itself is
+    // replayed later, at the point where the recording has it return.
+    if (stop == StopKind::kSyscallEntry) {
+      const Event* e = peek();
+      if (e && e->kind == EventKind::kSwitch && e->tid == cur_tid && e->switch_reason == kSwitchBlocked) {
+        if (info.entry.nr != e->nr) {
+          diverge("the thread entered " + syscall_name(info.entry.nr) + "(), the recording has it waiting in " +
+                  syscall_name(e->nr) + "()");
+          handled = true;
+          return;
+        }
+        st.pos++;
+        const Event* next = peek();
+        if (next && !switch_to(next->tid)) return;
+        handle();  // the next thread may have a stop of its own to process
+        return;
+      }
+    }
     handled = true;
     deliver = 0;
     switch (stop) {
       case StopKind::kSyscallEntry: on_syscall_entry(); break;
       case StopKind::kSyscallExit: on_syscall_exit(); break;
       case StopKind::kSignal: deliver = on_signal(stop_sig); break;
-      case StopKind::kEvent: if (stop_event == PTRACE_EVENT_EXEC) on_exec(); break;
+      case StopKind::kEvent:
+        if (stop_event == PTRACE_EVENT_EXEC) on_exec();
+        if (stop_event == PTRACE_EVENT_CLONE) on_clone();
+        break;
       case StopKind::kNone: break;
     }
     if (!diverged && !exited && stop == StopKind::kSyscallExit && st.pending == kNoEvent) maybe_checkpoint();
+  }
+
+  // Inside the replayed clone call: the new thread exists. Give it the
+  // recorded thread id and park it at its first stop until the recording
+  // says it runs.
+  void on_clone() {
+    unsigned long child = 0;
+    ptrace(PTRACE_GETEVENTMSG, pid, nullptr, &child);
+    const Event* e = peek();
+    if (!e || e->kind != EventKind::kThreadStart) {
+      diverge("the program started a thread, but the recording has " +
+              (e ? format_event(*e) : std::string("nothing more")) + " here");
+      return;
+    }
+    st.pos++;
+    pid_t c = static_cast<pid_t>(child);
+    int s = 0;
+    if (waitpid(c, &s, __WALL) != c || !WIFSTOPPED(s)) {
+      diverge("the new thread did not start");
+      return;
+    }
+    Parked p;
+    p.pid = c;
+    p.stop = StopKind::kSignal;  // its first SIGSTOP; resuming discards it
+    p.handled = true;
+    if (ticks_checked) p.counter.open(c, ticks_config, /*enable_on_exec=*/false);
+    parked[e->tid] = std::move(p);
   }
 
   // Everything that must happen before the program may run on: replay logic
   // for the current stop, and an asynchronous signal that is due. May move
   // the program forward (to a due signal). Returns false if the replay is
   // over, or if a user breakpoint stopped it on the way (`*bp_stop` set).
+  // Processes stops until the current thread has nothing left to process.
+  // (Processing one can switch threads, and the new current thread may be
+  // parked at a stop of its own, such as the entry of a blocking call.)
+  void handle_all() {
+    for (int guard = 0; guard < 100000 && !handled && !diverged && !exited; ++guard) handle();
+  }
+
   bool prepare(BpMode mode, std::vector<Hit>* hits, Stop* bp_stop) {
-    handle();
-    if (diverged || exited) return false;
+    for (int guard = 0; guard < 1000000; ++guard) {
+      handle_all();
+      if (diverged || exited) return false;
+      // The recording preempted this thread somewhere ahead: run it to exactly
+      // that moment, then hand the CPU to the thread of the next event.
+      const Event* e = peek();
+      if (e && e->kind == EventKind::kSwitch && e->tid == cur_tid && e->switch_reason == kSwitchPreempted &&
+          stop != StopKind::kSyscallEntry && deliver == 0) {
+        user_regs_struct want{};
+        if (!signal_regs(*e, &want)) {
+          diverge("the recording has no registers for a thread switch");
+          return false;
+        }
+        Moment m = moment();
+        if (!(m.ticks == e->ticks && regs_match(m.regs, want))) {
+          bool interrupted = false;
+          if (!land_in_code(e->ticks, want, mode, hits, &interrupted, bp_stop)) return false;
+          if (interrupted) return false;
+        }
+        st.pos++;
+        const Event* next = peek();
+        if (next && !switch_to(next->tid)) return false;
+        continue;
+      }
+      break;
+    }
     if (deliver == 0 && st.inject_pending == 0 && st.launched &&
         (stop == StopKind::kSyscallExit || stop == StopKind::kSignal || stop == StopKind::kNone)) {
       bool interrupted = false;
@@ -796,13 +1011,19 @@ struct ReplaySession::Impl {
         }
         break;
       case ReplayMode::kSignalSelf: {
+        // Signals the program sends itself (or one of its threads) must reach
+        // the replayed process, whose ids differ from the recorded ones.
         uint32_t a0 = static_cast<uint32_t>(e->args[0]);
         uint32_t a1 = static_cast<uint32_t>(e->args[1]);
-        if (e->nr == SYS_tgkill && a0 == rec_pid && a1 == rec_pid) {
-          r.rdi = r.rsi = static_cast<uint64_t>(pid);
+        if (e->nr == SYS_tgkill && a0 == rec_pid && replay_tid(a1)) {
+          r.rdi = static_cast<uint64_t>(leader);
+          r.rsi = static_cast<uint64_t>(replay_tid(a1));
           changed = true;
-        } else if ((e->nr == SYS_kill || e->nr == SYS_tkill) && a0 == rec_pid) {
-          r.rdi = static_cast<uint64_t>(pid);
+        } else if (e->nr == SYS_kill && a0 == rec_pid) {
+          r.rdi = static_cast<uint64_t>(leader);
+          changed = true;
+        } else if (e->nr == SYS_tkill && replay_tid(a0)) {
+          r.rdi = static_cast<uint64_t>(replay_tid(a0));
           changed = true;
         } else {
           emulate = true;
@@ -810,7 +1031,11 @@ struct ReplaySession::Impl {
         break;
       }
       case ReplayMode::kUnsupported:
-        diverge("the program starts a thread or process; replaying those arrives in Phase 7");
+        if (e->nr == SYS_clone && (e->args[0] & CLONE_THREAD)) {
+          mode = ReplayMode::kCloneThread;  // performed for real; see on_clone()
+          break;
+        }
+        diverge("the program starts a child process; replaying those is not supported yet (threads are)");
         return;
       default:
         break;
@@ -821,6 +1046,27 @@ struct ReplaySession::Impl {
     }
     if (changed && !set_regs(pid, r)) {
       diverge("cannot set the registers");
+      return;
+    }
+    if (e->nr == SYS_exit_group && !parked.empty()) group_exiting = true;
+    if (e->nr == SYS_exit && !parked.empty()) {
+      // This thread ends here while the others go on.
+      if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) != 0) {
+        diverge("cannot resume an exiting thread");
+        return;
+      }
+      int s = 0;
+      while (waitpid(pid, &s, __WALL) == pid && !(WIFEXITED(s) || WIFSIGNALED(s))) {
+        ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr);
+      }
+      const Event* x = peek();
+      if (!x || x->kind != EventKind::kExit || x->tid != cur_tid) {
+        diverge("a thread ended, but the recording has " + (x ? format_event(*x) : std::string("nothing more")) +
+                " here");
+        return;
+      }
+      st.pos++;
+      drop_current_and_switch();
       return;
     }
     if (syscall_never_returns(e->nr)) return;
@@ -864,6 +1110,22 @@ struct ReplaySession::Impl {
         r.rax = static_cast<uint64_t>(e.ret);
         if (!set_regs(pid, r)) diverge("cannot set the registers");
         return;
+      case ReplayMode::kCloneThread: {
+        // The program must see the recorded thread id: as clone's result, and
+        // where clone wrote the id into memory (glibc keeps it in the thread
+        // descriptor and uses it in locks).
+        if (got <= 0) {
+          diverge(strprintf("clone returned %lld, the recording had %lld", static_cast<long long>(got),
+                            static_cast<long long>(e.ret)));
+          return;
+        }
+        uint32_t rec_child = static_cast<uint32_t>(e.ret);
+        if (e.args[0] & CLONE_PARENT_SETTID) mem.write(e.args[2], &rec_child, sizeof rec_child);
+        if (e.args[0] & CLONE_CHILD_SETTID) mem.write(e.args[3], &rec_child, sizeof rec_child);
+        r.rax = static_cast<uint64_t>(e.ret);
+        if (!set_regs(pid, r)) diverge("cannot set the registers");
+        return;
+      }
       case ReplayMode::kMmap:
       case ReplayMode::kMremap:
         if (got != e.ret) {
@@ -974,6 +1236,15 @@ struct ReplaySession::Impl {
     exited = true;
     exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     mem.close();
+    if (group_exiting) {
+      // Every thread ended together; the recording lists their exits in the
+      // order it saw them, which need not match ours. The process's own
+      // status is the last one.
+      size_t first = st.pos;
+      while (st.pos < ev.size() && ev[st.pos].kind == EventKind::kExit) st.pos++;
+      if (st.pos == first) diverge("the program ended, but the recording continues");
+      return;
+    }
     const Event* e = peek();
     if (!e || e->kind != EventKind::kExit) {
       diverge("the program ended, but the recording continues with " +
@@ -1114,7 +1385,10 @@ struct ReplaySession::Impl {
   }
 
   void maybe_checkpoint() {
-    if (!reverse_ok || cp_frozen || exited || diverged) return;
+    // fork copies only the calling thread, so checkpoints are taken while
+    // the program has a single thread. Later moments are reached from the
+    // last such checkpoint by running forward.
+    if (!reverse_ok || cp_frozen || exited || diverged || !parked.empty()) return;
     if (!checkpoints.empty() && st.pos < last_cp_event + opt.checkpoint_every) return;
     if (const Event* e = peek(); e && e->kind == EventKind::kSignal) return;
     take_checkpoint();
@@ -1157,6 +1431,9 @@ struct ReplaySession::Impl {
     kill_active();
     counter = TicksCounter();
     pid = c;
+    leader = c;
+    cur_tid = cp.moment.tid;
+    group_exiting = false;
     exited = false;
     diverged = false;
     divergence.clear();
@@ -1206,7 +1483,7 @@ struct ReplaySession::Impl {
         handle();
         continue;
       }
-      if (!m.at_end && !m.at_event && st.pos == m.event && st.pending == kNoEvent &&
+      if (!m.at_end && !m.at_event && st.pos == m.event && cur_tid == m.tid && st.pending == kNoEvent &&
           stop != StopKind::kSyscallEntry && stop != StopKind::kEvent) {
         if (deliver != 0) {  // a signal about to enter its handler: the target lies beyond
           if (!step_once_into_handler()) return false;
@@ -1276,8 +1553,13 @@ struct ReplaySession::Impl {
     done.kind = Stop::kStep;
     if (!handled) {
       StopKind k = stop;
+      uint32_t was = cur_tid;
       handle();
       if (diverged || exited) return finish();
+      if (cur_tid != was) {  // the recording switched threads here: that is the step
+        handle_all();
+        return diverged || exited ? finish() : done;
+      }
       if (k == StopKind::kSyscallEntry || k == StopKind::kEvent) {
         // Complete the system call (or exec): run to its exit stop.
         if (!resume_raw(PTRACE_SYSCALL, 0)) return finish();
@@ -1540,14 +1822,33 @@ struct ReplaySession::Impl {
     const Event& e = ev[index];
     size_t first = checkpoints.empty() ? 0 : checkpoints[0].moment.event;
     if (reverse_ok && index < first) return restart();
-    if (e.kind == EventKind::kExit) {
+    bool trailing_exit = true;  // only exits from here on: the end of the program
+    for (size_t j = index; j < ev.size() && trailing_exit; ++j) trailing_exit = ev[j].kind == EventKind::kExit;
+    if (e.kind == EventKind::kExit && trailing_exit) {
       Moment end;
       end.at_end = true;
       return seek(end);
     }
+    // Events with no stop of their own: a thread starting happens inside its
+    // clone call, a thread ending inside its exit call, and a time-slice
+    // switch at an exact point in the code.
+    if ((e.kind == EventKind::kThreadStart || e.kind == EventKind::kExit) && index > 0) {
+      return run_to_event(index - 1);
+    }
+    if (e.kind == EventKind::kSwitch && e.switch_reason == kSwitchPreempted) {
+      Moment m;
+      m.event = index;
+      m.tid = e.tid;
+      m.ticks = e.ticks;
+      if (!signal_regs(e, &m.regs)) return finish();
+      Stop s = seek(m);
+      if (s.kind != Stop::kDiverged) s.kind = Stop::kEvent;
+      return s;
+    }
     if (e.kind == EventKind::kSignal && !natural[index]) {
       Moment m;
       m.event = index;
+      m.tid = e.tid;
       m.ticks = e.ticks;
       if (!signal_regs(e, &m.regs)) return finish();
       Stop s = seek(m);

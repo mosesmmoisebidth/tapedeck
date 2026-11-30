@@ -95,6 +95,11 @@ std::string format_event(const Event& e) {
     case EventKind::kExit:
       if (WIFSIGNALED(e.wait_status)) return "killed by " + signal_name(WTERMSIG(e.wait_status));
       return strprintf("exited with code %d", WEXITSTATUS(e.wait_status));
+    case EventKind::kSwitch:
+      if (e.switch_reason == kSwitchBlocked) {
+        return "gives up the CPU: waiting in " + syscall_name(e.nr) + "()";
+      }
+      return strprintf("gives up the CPU: time slice over  at 0x%llx", static_cast<unsigned long long>(e.rip));
   }
   return "?";
 }

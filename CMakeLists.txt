@@ -15,8 +15,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
-add_executable(tapedeck
-  src/main.cpp
+# Everything except the command line front end, shared by the CLI, the tests
+# and tapedeck studio.
+add_library(tapedeck_core STATIC
   src/bench.cpp
   src/dump.cpp
   src/envcheck.cpp
@@ -25,6 +26,7 @@ add_executable(tapedeck
   src/perf_ticks.cpp
   src/recorder.cpp
   src/replayer.cpp
+  src/session.cpp
   src/syscall_model.cpp
   src/syscalls.cpp
   src/trace.cpp
@@ -32,16 +34,27 @@ add_executable(tapedeck
   src/util.cpp
   asm/calibrate.S
   asm/vdso_stubs.S)
-target_include_directories(tapedeck PRIVATE src)
+target_include_directories(tapedeck_core PUBLIC src)
+target_compile_options(tapedeck_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wshadow>)
+
+add_executable(tapedeck src/main.cpp)
+target_link_libraries(tapedeck PRIVATE tapedeck_core)
 target_compile_definitions(tapedeck PRIVATE TAPEDECK_VERSION="${PROJECT_VERSION}")
-target_compile_options(tapedeck PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wshadow>)
+target_compile_options(tapedeck PRIVATE -Wall -Wextra -Wshadow)
 
 # Small programs the tests record.
 enable_testing()
-foreach(prog hello rdtsc files loop random clock pid crash alarm)
+foreach(prog hello rdtsc files loop random clock pid crash alarm watch)
   add_executable(td_test_${prog} tests/programs/${prog}.c)
   set_target_properties(td_test_${prog} PROPERTIES
     OUTPUT_NAME ${prog}
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 endforeach()
+# The time-travel test wants plain, unoptimised code with debug info.
+target_compile_options(td_test_watch PRIVATE -O0 -g)
+
+add_executable(td_session_test tests/session_test.cpp)
+target_link_libraries(td_session_test PRIVATE tapedeck_core)
+set_target_properties(td_session_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+
 add_test(NAME smoke COMMAND bash ${CMAKE_SOURCE_DIR}/tests/smoke.sh ${CMAKE_BINARY_DIR})

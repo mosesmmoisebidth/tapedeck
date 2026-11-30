@@ -38,7 +38,14 @@ bool set_regs(pid_t pid, const user_regs_struct& r);
 
 // Overwrites the vDSO clock functions with the stubs in asm/vdso_stubs.S so
 // they make real system calls. Returns how many functions were patched
-// (0 if there is no vDSO), or -1 with `error` set.
-int patch_vdso(pid_t pid, const TraceeMem& mem, std::string* error);
+// (0 if there is no vDSO), or -1 with `error` set. If `syscall_insn` is not
+// null, it receives the address of a `syscall` instruction inside one of the
+// stubs, which replay uses to make the program perform calls of our own.
+int patch_vdso(pid_t pid, const TraceeMem& mem, std::string* error,
+               uint64_t* syscall_insn = nullptr);
+
+// Debug registers DR0 to DR7 of a stopped thread.
+bool set_debugreg(pid_t pid, int index, uint64_t value);
+uint64_t get_debugreg(pid_t pid, int index);
 
 }  // namespace td

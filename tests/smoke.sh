@@ -150,6 +150,20 @@ else
   bad "a changed program was not detected (exit code $rc)"; cat "$T/changed.err"
 fi
 
+# 12. Time travel: reverse-continue, reverse-step, watchpoints, breakpoints, event jumps.
+if grep -q "fast mode" "$T/env.txt" && [ -x "$P/td_session_test" ]; then
+  base=0x555555554000  # where a PIE program loads with address randomisation off
+  bal=$(nm "$P/watch" | awk '$3 == "balance" {print $1}')
+  app=$(nm "$P/watch" | awk '$3 == "apply" {print $1}')
+  "$TD" record -q -o "$T/r-watch" -- "$P/watch" > /dev/null 2>&1
+  if "$P/td_session_test" "$T/r-watch" "$(printf 0x%x $((base + 0x$bal)))" \
+       "$(printf 0x%x $((base + 0x$app)))" > "$T/session.txt" 2>&1; then
+    ok "time travel: $(grep -c '^PASS' "$T/session.txt") checks (reverse-continue, reverse-step, watchpoints, breakpoints)"
+  else
+    bad "time travel"; cat "$T/session.txt"
+  fi
+fi
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -20,6 +20,7 @@ struct LaunchSpec {
   uint64_t stack_cur = 0;
   uint64_t stack_max = 0;
   bool output_to_null = false;  // stdout and stderr to /dev/null
+  bool new_process_group = false;  // keep Ctrl-C in our terminal away from the program
 };
 
 // Forks a child that turns off address randomisation, makes rdtsc fault,

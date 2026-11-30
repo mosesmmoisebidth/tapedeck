@@ -41,6 +41,7 @@ pid_t launch_traced(const LaunchSpec& spec) {
     fprintf(stderr, "tapedeck: cannot enter %s: %s\n", spec.cwd.c_str(), strerror(errno));
     _exit(127);
   }
+  if (spec.new_process_group) setpgid(0, 0);
   if (spec.set_stack_limit) {
     // The stack limit decides where the kernel places mmap regions.
     rlimit rl{static_cast<rlim_t>(spec.stack_cur), static_cast<rlim_t>(spec.stack_max)};

@@ -5,6 +5,7 @@
 #include <sys/ptrace.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -80,7 +81,17 @@ bool set_regs(pid_t pid, const user_regs_struct& r) {
   return ptrace(PTRACE_SETREGS, pid, nullptr, &r) == 0;
 }
 
-int patch_vdso(pid_t pid, const TraceeMem& mem, std::string* error) {
+bool set_debugreg(pid_t pid, int index, uint64_t value) {
+  long off = static_cast<long>(offsetof(struct user, u_debugreg) + static_cast<size_t>(index) * sizeof(long));
+  return ptrace(PTRACE_POKEUSER, pid, reinterpret_cast<void*>(off), reinterpret_cast<void*>(value)) == 0;
+}
+
+uint64_t get_debugreg(pid_t pid, int index) {
+  long off = static_cast<long>(offsetof(struct user, u_debugreg) + static_cast<size_t>(index) * sizeof(long));
+  return static_cast<uint64_t>(ptrace(PTRACE_PEEKUSER, pid, reinterpret_cast<void*>(off), nullptr));
+}
+
+int patch_vdso(pid_t pid, const TraceeMem& mem, std::string* error, uint64_t* syscall_insn) {
   struct Stub {
     const char* symbol;
     const unsigned char* begin;
@@ -162,6 +173,7 @@ int patch_vdso(pid_t pid, const TraceeMem& mem, std::string* error) {
           return -1;
         }
         patched.insert(addr);
+        if (syscall_insn && *syscall_insn == 0) *syscall_insn = addr + 5;  // after "mov eax, NR"
       }
     }
   }

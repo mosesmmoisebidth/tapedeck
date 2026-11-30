@@ -508,10 +508,21 @@ void App::events_window() {
   size_t cur = snap_.at_end ? ev.size() : snap_.moment.event;
   ImGuiTableFlags tf = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
                        ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable;
-  if (ImGui::BeginTable("events", 3, tf)) {
+  // A thread column, only for recordings with more than one thread. (The
+  // event list does not change, so this is worked out once.)
+  static const void* scanned = nullptr;
+  static bool threaded = false;
+  if (scanned != ev.data()) {
+    scanned = ev.data();
+    threaded = std::any_of(ev.begin(), ev.end(),
+                           [](const Event& x) { return x.kind == EventKind::kThreadStart && !x.new_process; });
+  }
+  int cols = threaded ? 4 : 3;
+  if (ImGui::BeginTable(threaded ? "events-threads" : "events", cols, tf)) {
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 56);
     ImGui::TableSetupColumn("branches", ImGuiTableColumnFlags_WidthFixed, 96);
+    if (threaded) ImGui::TableSetupColumn("thread", ImGuiTableColumnFlags_WidthFixed, 64);
     ImGui::TableSetupColumn("event", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableHeadersRow();
     ImGuiListClipper clip;
@@ -541,7 +552,14 @@ void App::events_window() {
         ImGui::PushStyleColor(ImGuiCol_Text, pal::v4(pal::kFaint));
         ImGui::TextUnformatted(e.ticks == td::kNoTicks ? "-" : with_commas(e.ticks).c_str());
         ImGui::PopStyleColor();
-        ImGui::TableSetColumnIndex(2);
+        if (threaded) {
+          // The thread the event happens on (a new thread is announced by its parent).
+          ImGui::TableSetColumnIndex(2);
+          ImGui::PushStyleColor(ImGuiCol_Text, pal::v4(pal::kTeal));
+          ImGui::Text("%u", e.kind == EventKind::kThreadStart ? e.parent_tid : e.tid);
+          ImGui::PopStyleColor();
+        }
+        ImGui::TableSetColumnIndex(cols - 1);
         ImVec2 p = ImGui::GetCursorScreenPos();
         dot(ImGui::GetWindowDrawList(), ImVec2(p.x + 4, p.y + ImGui::GetTextLineHeight() * 0.5f), 3.5f,
             cat_color(category(e)));

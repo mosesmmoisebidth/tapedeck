@@ -149,6 +149,13 @@ export TAPEDECK_NO_BUFFER=1
 replay_same ls-unbuffered ls -la --time-style=+%s "$T/dir"
 unset TAPEDECK_NO_BUFFER
 "$TD" dump "$T/r-ls-unbuffered" | grep -q "(in process)" && bad "TAPEDECK_NO_BUFFER still buffered calls"
+# Replay answers each emulated call with one stop (PTRACE_SYSEMU). The older
+# two-stop path (TAPEDECK_NO_SYSEMU=1) must give the same result.
+if TAPEDECK_NO_SYSEMU=1 "$TD" replay "$T/r-ls" 2>&1 > /dev/null | grep -q "replay matched the recording"; then
+  ok "replay with two stops per call (TAPEDECK_NO_SYSEMU) matches too"
+else
+  bad "replay with TAPEDECK_NO_SYSEMU"
+fi
 if command -v python3 > /dev/null; then
   replay_same python3 python3 -c 'import random, time, os; print(random.random(), time.time(), os.getpid())'
 fi

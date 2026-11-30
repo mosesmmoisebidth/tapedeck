@@ -167,8 +167,17 @@ struct ReplaySession::Impl {
     ReplayMode pending_mode = ReplayMode::kEmulate;
     bool pending_emulated = false;
     int inject_pending = 0;
+    bool emu_entry = false;
   };
   std::map<uint32_t, Parked> parked;  // keyed by the recorded thread id
+
+  // One stop per emulated call (see resume_raw): the program runs under
+  // PTRACE_SYSEMU, so the kernel stops at each call's entry and never makes
+  // the call. We answer it right there; there is no exit stop. Calls that must
+  // really happen are rewound and made again under PTRACE_SYSCALL.
+  bool use_sysemu = getenv("TAPEDECK_NO_SYSEMU") == nullptr;
+  bool emu_entry = false;        // the current stop is a PTRACE_SYSEMU entry: the call will not run
+  bool last_resume_emu = false;  // the last resume asked for PTRACE_SYSEMU(_SINGLESTEP)
   uint32_t cur_tid = 0;               // recorded id of the current thread
   pid_t leader = -1;                  // the replayed process (its first thread)
   bool group_exiting = false;         // exit_group was called: every thread is about to end
@@ -230,6 +239,7 @@ struct ReplaySession::Impl {
     p.pending_mode = st.pending_mode;
     p.pending_emulated = st.pending_emulated;
     p.inject_pending = st.inject_pending;
+    p.emu_entry = emu_entry;
   }
 
   void load_current(Parked& p) {
@@ -246,6 +256,7 @@ struct ReplaySession::Impl {
     st.pending_mode = p.pending_mode;
     st.pending_emulated = p.pending_emulated;
     st.inject_pending = p.inject_pending;
+    emu_entry = p.emu_entry;
   }
 
   // Makes the thread recorded as `rec` the current one; the old one is parked.
@@ -569,6 +580,7 @@ struct ReplaySession::Impl {
         return;
       }
       stop = info.op == kSyscallInfoEntry ? StopKind::kSyscallEntry : StopKind::kSyscallExit;
+      emu_entry = stop == StopKind::kSyscallEntry && last_resume_emu;
     } else if (sig == SIGTRAP && event != 0) {
       stop = StopKind::kEvent;
       stop_event = event;
@@ -612,7 +624,15 @@ struct ReplaySession::Impl {
     handled = true;
     deliver = 0;
     switch (stop) {
-      case StopKind::kSyscallEntry: on_syscall_entry(); break;
+      case StopKind::kSyscallEntry:
+        on_syscall_entry();
+        if (emu_entry && !diverged && st.pending != kNoEvent && st.pending_emulated) {
+          // Answered from the trace and never made: finish it here. There is
+          // no exit stop; this stop stands in for it.
+          stop = StopKind::kSyscallExit;
+          on_syscall_exit();
+        }
+        break;
       case StopKind::kSyscallExit: on_syscall_exit(); break;
       case StopKind::kSignal: deliver = on_signal(stop_sig); break;
       case StopKind::kEvent:
@@ -699,10 +719,87 @@ struct ReplaySession::Impl {
     return !diverged && !exited;
   }
 
+  // Resumes the current thread. PTRACE_SYSCALL ("to the next system call
+  // stop") becomes PTRACE_SYSEMU, and PTRACE_SINGLESTEP becomes
+  // PTRACE_SYSEMU_SINGLESTEP, whenever no real call is in progress: the next
+  // call then stops at its entry without being made, and its exit stop never
+  // comes. While a real call is in progress we need its exit stop, so the
+  // request stays as it is; likewise for tapedeck's own launcher.
   bool resume_raw(int request, int sig) {
-    if (ptrace(static_cast<__ptrace_request>(request), pid, nullptr,
-               reinterpret_cast<void*>(static_cast<long>(sig))) != 0) {
+    int req = request;
+    if (use_sysemu && st.launched && st.pending == kNoEvent) {
+      if (request == PTRACE_SYSCALL) req = PTRACE_SYSEMU;
+      if (request == PTRACE_SINGLESTEP) req = PTRACE_SYSEMU_SINGLESTEP;
+    }
+    last_resume_emu = req == PTRACE_SYSEMU || req == PTRACE_SYSEMU_SINGLESTEP;
+    emu_entry = false;
+    if (ptrace(static_cast<__ptrace_request>(req), pid, nullptr, reinterpret_cast<void*>(static_cast<long>(sig))) !=
+        0) {
       diverge(strprintf("cannot resume the program: %s", strerror(errno)));
+      return false;
+    }
+    return true;
+  }
+
+  // At a PTRACE_SYSEMU entry the call will not be made. For a call that must
+  // really happen, rewind to the `syscall` instruction and run it again under
+  // PTRACE_SYSCALL: the kernel first reports the exit of the skipped call,
+  // then the new entry. Leaves the thread at that (real) entry stop.
+  bool reenter_for_real() {
+    user_regs_struct r{};
+    if (!get_regs(pid, &r)) {
+      diverge("cannot read the registers");
+      return false;
+    }
+    uint64_t after = r.rip;
+    r.rip -= 2;
+    r.rax = r.orig_rax;
+    if (!set_regs(pid, r)) {
+      diverge("cannot set the registers");
+      return false;
+    }
+    emu_entry = false;
+    last_resume_emu = false;
+    for (int i = 0; i < 4; ++i) {
+      if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) != 0) {
+        diverge(strprintf("cannot resume the program: %s", strerror(errno)));
+        return false;
+      }
+      int s = 0;
+      if (!wait_stop(&s)) return false;
+      SyscallInfo si{};
+      if (WSTOPSIG(s) != kSyscallStopSig || !get_syscall_info(pid, &si)) {
+        diverge(describe_stop(s) + " while making a system call for real");
+        return false;
+      }
+      if (si.op == kSyscallInfoEntry) {
+        if (si.instruction_pointer != after) {
+          diverge("a system call made for real entered at a different address");
+          return false;
+        }
+        info = si;
+        return true;
+      }
+    }
+    diverge("could not make a system call for real");
+    return false;
+  }
+
+  // At a PTRACE_SYSEMU entry whose call we already answered: let the kernel
+  // finish it, so the thread sits at a real exit stop (same registers). Needed
+  // before anything that makes the program run a call of our own.
+  bool settle() {
+    if (!emu_entry) return true;
+    emu_entry = false;
+    last_resume_emu = false;
+    if (ptrace(PTRACE_SYSCALL, pid, nullptr, nullptr) != 0) {
+      diverge(strprintf("cannot resume the program: %s", strerror(errno)));
+      return false;
+    }
+    int s = 0;
+    if (!wait_stop(&s)) return false;
+    if (WSTOPSIG(s) != kSyscallStopSig) {
+      diverge(describe_stop(s) + " while finishing an emulated system call");
       return false;
     }
     return true;
@@ -1004,6 +1101,24 @@ struct ReplaySession::Impl {
     size_t idx = st.pos++;
     preload_flush(idx);
     ReplayMode mode = record_blocks(e->nr) ? ReplayMode::kEmulate : replay_mode(e->nr);
+    if (emu_entry) {
+      // Stopped under PTRACE_SYSEMU, so the call will not be made. Most are
+      // answered from the trace anyway; the rest must be made for real.
+      bool real = true;
+      uint32_t a0 = static_cast<uint32_t>(e->args[0]);
+      uint32_t a1 = static_cast<uint32_t>(e->args[1]);
+      switch (mode) {
+        case ReplayMode::kEmulate: real = false; break;
+        case ReplayMode::kMmap: real = e->ret >= 0; break;
+        case ReplayMode::kSignalSelf:
+          real = (e->nr == SYS_tgkill && a0 == rec_pid && replay_tid(a1)) || (e->nr == SYS_kill && a0 == rec_pid) ||
+                 (e->nr == SYS_tkill && replay_tid(a0));
+          break;
+        case ReplayMode::kUnsupported: real = e->nr == SYS_clone && (e->args[0] & CLONE_THREAD); break;
+        default: break;
+      }
+      if (real && !reenter_for_real()) return;
+    }
     user_regs_struct r{};
     if (!get_regs(pid, &r)) {
       diverge("cannot read the registers");
@@ -1433,6 +1548,7 @@ struct ReplaySession::Impl {
   }
 
   void take_checkpoint() {
+    if (!settle()) return;
     user_regs_struct r{};
     if (!get_regs(pid, &r)) return;
     Moment m = moment();
@@ -1483,6 +1599,8 @@ struct ReplaySession::Impl {
     if (ticks_checked) counter.open(pid, ticks_config, /*enable_on_exec=*/false);
     st = cp.state;
     mark_trap_stop();
+    emu_entry = false;
+    last_resume_emu = false;
     return true;
   }
 
@@ -1598,8 +1716,9 @@ struct ReplaySession::Impl {
         handle_all();
         return diverged || exited ? finish() : done;
       }
-      if (k == StopKind::kSyscallEntry || k == StopKind::kEvent) {
-        // Complete the system call (or exec): run to its exit stop.
+      if ((k == StopKind::kSyscallEntry || k == StopKind::kEvent) && stop != StopKind::kSyscallExit) {
+        // Complete the system call (or exec): run to its exit stop. (An
+        // emulated call under PTRACE_SYSEMU is complete already.)
         if (!resume_raw(PTRACE_SYSCALL, 0)) return finish();
         int s = 0;
         if (!wait_stop(&s)) return finish();

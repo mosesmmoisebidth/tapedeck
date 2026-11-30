@@ -164,7 +164,9 @@ common calls that never block (the stat family, `statx`, xattrs, `readlink`, clo
 instead, by `libtapedeck_preload.so`: a seccomp filter lets calls through untraced from one
 `syscall` instruction in a small assembly gadget, and the library's replacements for those
 glibc functions write each call and its results to a buffer that tapedeck copies into the
-trace at the next stop. Replay is still checked at every event. Loading the library costs
+trace at the next stop. Replay is still checked at every event, and runs under
+`PTRACE_SYSEMU`, so each call answered from the trace costs one stop instead of two (replay of
+the `ls` above: 1.05 s before, 0.55 s now). Loading the library costs
 about a dozen traced calls at startup (the compute loop row). Calls glibc makes internally
 (`readdir` in `find`) still stop; see the [roadmap](docs/PLAN.md).
 

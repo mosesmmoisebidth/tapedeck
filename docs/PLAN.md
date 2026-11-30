@@ -150,9 +150,17 @@ Measured (i7-1165G7, WSL2): `ls -la /usr/bin` 71x slower than native with every 
 4.4x with the library; `find` 74x to 48x (the rest are calls glibc makes internally, through
 no function a library can replace); a loop reading the clock under a 1 ms timer 3,162x to 222x.
 
+**Replay, one stop per call (done).** Replay runs the program under `PTRACE_SYSEMU` whenever
+no real call is in progress: the kernel stops at each call's entry and never makes the call,
+so a call answered from the trace costs one stop instead of an entry and an exit stop. A call
+that must really happen (`mmap`, `clone`, `exit`) is rewound to its `syscall` instruction and
+made again under `PTRACE_SYSCALL`. Before a checkpoint fork the thread is first moved to a
+real exit stop. Replay of `ls -la /usr/bin` went from 1.05 s to 0.55 s, `find` from 5.6 s to
+2.9 s; `TAPEDECK_NO_SYSEMU=1` keeps the old path.
+
 **Next.** Patch the `syscall` instructions inside glibc at run time so its internal calls
-(`readdir`, `opendir`, `closedir`) are buffered too, and let replay answer buffered calls
-without two stops each.
+(`readdir`, `opendir`, `closedir`) are buffered too, and replay runs of buffered calls with no
+stop at all.
 
 ### Phase 9: release polish
 Static binaries, a `.deb`, an install script, docs, the demo GIF and a write-up.

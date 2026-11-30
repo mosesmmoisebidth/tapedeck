@@ -58,3 +58,20 @@ target_link_libraries(td_session_test PRIVATE tapedeck_core)
 set_target_properties(td_session_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 
 add_test(NAME smoke COMMAND bash ${CMAKE_SOURCE_DIR}/tests/smoke.sh ${CMAKE_BINARY_DIR})
+
+# tapedeck studio, the desktop UI. Needs SDL2, OpenGL and elfutils libdw.
+# Off by default while the first version is being brought up.
+option(TAPEDECK_STUDIO "Build tapedeck studio, the desktop debugger (work in progress)" OFF)
+if(TAPEDECK_STUDIO)
+  find_package(SDL2 QUIET)
+  find_package(OpenGL QUIET)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(LIBDW QUIET libdw)
+  endif()
+  if(SDL2_FOUND AND OpenGL_FOUND AND LIBDW_FOUND)
+    add_subdirectory(studio)
+  else()
+    message(STATUS "tapedeck studio skipped: it needs SDL2, OpenGL and libdw (elfutils)")
+  endif()
+endif()
